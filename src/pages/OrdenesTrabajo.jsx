@@ -10,16 +10,23 @@ export default function OrdenesTrabajo() {
   const [busqueda, setBusqueda] = useState('');
   const [otSeleccionada, setOtSeleccionada] = useState(null);
   const [detalleFases, setDetalleFases] = useState([]);
-  const [adicionales, setAdicionales] = useState([]); 
   
-  const [nuevoAdicional, setNuevoAdicional] = useState({ tipo: 'REPUESTO', descripcion: '', monto: '' });
   const [nuevoGasto, setNuevoGasto] = useState({ descripcion: '', monto: '' });
   const [gastosExtra, setGastosExtra] = useState([]); 
 
+  // NUEVOS ESTADOS PARA LA ASIGNACIÓN MÚLTIPLE
   const [nuevaOT, setNuevaOT] = useState({ 
-    recepcion_id: '', empleado_id: '', fecha_estimada_entrega: '', observaciones: '', 
-    esSeguro: false, montoSeguro: '' 
+    recepcion_id: '', 
+    empleado_id: '', 
+    ramplero_id: '',
+    monto_chapista: '',
+    monto_ramplero: '',
+    fecha_estimada_entrega: '', 
+    observaciones: '', 
+    esSeguro: false, 
+    montoSeguro: '' 
   });
+  const [asignarRampla, setAsignarRampla] = useState(false);
     
   const [archivoSeguro, setArchivoSeguro] = useState(null);
   const [guardandoOT, setGuardandoOT] = useState(false); 
@@ -28,50 +35,54 @@ export default function OrdenesTrabajo() {
     cargarDatos();
   }, []);
 
-  const cargarDatos = async () => {
-    // Incluimos el campo 'seguro' de la tabla recepciones
+    const cargarDatos = async () => {
+    // 1. Cargar Recepciones
     const { data: recData } = await supabase.from('recepciones').select(`id, cliente_nombre, vehiculo_id, seguro, vehiculos (placa, marca, modelo)`);
     const { data: otData } = await supabase.from('ordenes_trabajo').select('recepcion_id');
     const recepcionesConOT = otData?.map(ot => ot.recepcion_id) || [];
     if (recData) setRecepciones(recData.filter(rec => !recepcionesConOT.includes(rec.id)));
 
+    // 2. Cargar Empleados
     const { data: empData } = await supabase.from('empleados').select('id, nombre, cargo');
     if (empData) setEmpleados(empData);
 
-    // Incluimos el nombre_seguro para mostrarlo en la tabla
-    const { data: ordenesData } = await supabase.from('ordenes_trabajo').select(`*, vehiculos (placa, marca, modelo), empleados (nombre)`).order('fecha_asignacion', { ascending: false });
-    if (ordenesData) setOrdenesCreadas(ordenesData);
+        // 3. Cargar Órdenes (Aquí le decimos que use el ID del chapista)
+    const { data: ordenesData, error } = await supabase.from('ordenes_trabajo')
+      .select(`*, vehiculos (placa, marca, modelo), empleados!empleado_id (nombre)`)
+      .order('fecha_asignacion', { ascending: false });
+      
+    if (error) {
+      console.error("Error cargando órdenes:", error);
+      alert("Hubo un error al cargar las órdenes. Revisa la consola.");
+    } else if (ordenesData) {
+      console.log("Órdenes encontradas:", ordenesData); // Para que veas en la consola si llegan
+      setOrdenesCreadas(ordenesData);
+    }
   };
 
   const crearOT = async (e) => {
     e.preventDefault();
-    if (!nuevaOT.recepcion_id || !nuevaOT.empleado_id) return alert("Seleccione vehículo y empleado");
+    if (!nuevaOT.recepcion_id || !nuevaOT.empleado_id) return alert("Seleccione vehículo y empleado principal");
     
     setGuardandoOT(true);
 
     const recepcion = recepciones.find(r => r.id === nuevaOT.recepcion_id);
     const empleado = empleados.find(emp => emp.id === nuevaOT.empleado_id);
-
-    // Verificamos si la recepción ya tenía un seguro (Alianza, Sura, etc)
-    const tieneSeguroRecepcion = recepcion.seguro && recepcion.seguro !== 'SIN SEGURO';
-    
-    // Si la recepción ya tiene seguro, autocompletamos
-    if (tieneSeguroRecepcion && !nuevaOT.esSeguro) {
-        setNuevaOT(prev => ({ ...prev, esSeguro: true }));
-    }
+    const ramplero = asignarRampla ? empleados.find(emp => emp.id === nuevaOT.ramplero_id) : null;
 
     const { data: proforma } = await supabase.from('proformas').select('total').eq('vehiculo_id', recepcion.vehiculo_id).order('fecha', { ascending: false }).limit(1);
     const totalProforma = proforma && proforma.length > 0 ? proforma[0].total : 0;
 
     let urlSeguro = null;
     
+    // Subida del archivo del seguro
     if (nuevaOT.esSeguro && archivoSeguro) {
       const fileExt = archivoSeguro.name.split('.').pop();
       const fileName = `seguro_${Date.now()}.${fileExt}`;
       const { error: uploadError } = await supabase.storage.from('recepciones_fotos').upload(fileName, archivoSeguro);
       
       if (!uploadError) {
-        const { data: urlData } = supabase.storage.from('recepciones_fotos').getPublicUrl(fileName);
+        const { data: urlData } = await supabase.storage.from('recepciones_fotos').getPublicUrl(fileName);
         urlSeguro = urlData.publicUrl;
       } else {
         alert("Error al subir el archivo del seguro: " + uploadError.message);
@@ -80,16 +91,19 @@ export default function OrdenesTrabajo() {
       }
     }
 
-    // Guardamos la OT. Hereda el nombre del seguro de la recepción.
+    // Creamos la OT con la división de montos
     const { data: otGuardada, error } = await supabase.from('ordenes_trabajo').insert([{
       recepcion_id: nuevaOT.recepcion_id, 
       vehiculo_id: recepcion.vehiculo_id, 
       empleado_id: nuevaOT.empleado_id,
+      ramplero_id: asignarRampla ? nuevaOT.ramplero_id : null,
+      monto_chapista: parseFloat(nuevaOT.monto_chapista) || totalProforma,
+      monto_ramplero: asignarRampla ? (parseFloat(nuevaOT.monto_ramplero) || 0) : 0,
       fecha_estimada_entrega: nuevaOT.fecha_estimada_entrega || null, 
       observaciones: nuevaOT.observaciones.toUpperCase(), 
       proforma_total: totalProforma,
       archivo_seguro_url: urlSeguro,
-      nombre_seguro: recepcion.seguro, // <-- HEREDA EL SEGURO DE LA RECEPCIÓN
+      nombre_seguro: recepcion.seguro,
       monto_aprobado_seguro: nuevaOT.esSeguro ? parseFloat(nuevaOT.montoSeguro) || 0 : 0 
     }]).select();
 
@@ -99,18 +113,34 @@ export default function OrdenesTrabajo() {
       return;
     }
 
-    let fases = [];
+    // LÓGICA DE FASES DIVIDIDAS
+    let fasesAInsertar = [];
+    
+    // Fases del Chapista / Mecánico
     if (empleado.cargo === 'MECANICO') {
-      fases = ['DIAGNOSTICO', 'PRESUPUESTO', 'REPARACION', 'PRUEBA', 'FINALIZADO'];
+      fasesAInsertar.push(...['DIAGNOSTICO', 'PRESUPUESTO', 'REPARACION', 'PRUEBA'].map(fase => ({ ot_id: otGuardada[0].id, nombre_fase: fase, estado: 'PENDIENTE', asignado_a: nuevaOT.empleado_id })));
     } else {
-      fases = ['CHAPERIO', 'PREPARADO', 'PINTURA', 'PULIDO', 'ARMADO', 'LAVADO'];
+      fasesAInsertar.push(...['CHAPERIO', 'PREPARADO', 'PINTURA', 'PULIDO', 'ARMADO', 'LAVADO'].map(fase => ({ ot_id: otGuardada[0].id, nombre_fase: fase, estado: 'PENDIENTE', asignado_a: nuevaOT.empleado_id })));
     }
-    await supabase.from('ot_fases').insert(fases.map(fase => ({ ot_id: otGuardada[0].id, nombre_fase: fase, estado: 'PENDIENTE' })));
+
+    // Fases del Ramplero (Si se asignó)
+    if (asignarRampla && ramplero) {
+      fasesAInsertar.push(
+        { ot_id: otGuardada[0].id, nombre_fase: 'INICIO RAMPLA', estado: 'PENDIENTE', asignado_a: ramplero.id },
+        { ot_id: otGuardada[0].id, nombre_fase: 'FIN RAMPLA', estado: 'PENDIENTE', asignado_a: ramplero.id }
+      );
+    }
+
+    // Insertamos todas las fases juntas
+    if (fasesAInsertar.length > 0) {
+      await supabase.from('ot_fases').insert(fasesAInsertar);
+    }
 
     alert("¡Orden creada exitosamente!");
     
     setMostrarFormulario(false);
-    setNuevaOT({ recepcion_id: '', empleado_id: '', fecha_estimada_entrega: '', observaciones: '', esSeguro: false, montoSeguro: '' });
+    setNuevaOT({ recepcion_id: '', empleado_id: '', ramplero_id: '', monto_chapista: '', monto_ramplero: '', fecha_estimada_entrega: '', observaciones: '', esSeguro: false, montoSeguro: '' });
+    setAsignarRampla(false);
     setArchivoSeguro(null);
     setGuardandoOT(false); 
     cargarDatos();
@@ -118,7 +148,7 @@ export default function OrdenesTrabajo() {
 
   const abrirDetalle = async (ot) => {
     setOtSeleccionada(ot);
-    const { data: fases } = await supabase.from('ot_fases').select('*').eq('ot_id', ot.id);
+    const { data: fases } = await supabase.from('ot_fases').select('*, empleados(nombre)').eq('ot_id', ot.id);
     setDetalleFases(fases || []);
 
     const { data: gastos } = await supabase.from('ot_gastos').select('*').eq('ot_id', ot.id).order('fecha', { ascending: false });
@@ -140,12 +170,6 @@ export default function OrdenesTrabajo() {
     abrirDetalle(otSeleccionada);
   };
 
-  const agregarAdicional = () => {
-    if (!nuevoAdicional.descripcion || !nuevoAdicional.monto) return alert("Complete los datos");
-    setAdicionales([...adicionales, { ...nuevoAdicional, id: Date.now() }]);
-    setNuevoAdicional({ tipo: 'REPUESTO', descripcion: '', monto: '' });
-  };
-
   const ordenesFiltradas = ordenesCreadas.filter(ot => {
     const texto = busqueda.toUpperCase();
     return ot.vehiculos?.placa?.toUpperCase().includes(texto);
@@ -159,54 +183,109 @@ export default function OrdenesTrabajo() {
         </button>
       </div>
 
-      {mostrarFormulario && (
+            {mostrarFormulario && (
         <div style={{ background: 'white', padding: '20px', borderRadius: '8px', marginBottom: '20px' }}>
           <h3>Nueva Asignación</h3>
-          <form onSubmit={crearOT} style={{ display: 'flex', flexDirection: 'column', gap: '15px', maxWidth: '500px' }}>
-            <select value={nuevaOT.recepcion_id} onChange={e => setNuevaOT({...nuevaOT, recepcion_id: e.target.value})} required style={{ padding: '10px' }}>
-              <option value="">Seleccione vehículo...</option>
-              {recepciones.map(rec => (
-                <option key={rec.id} value={rec.id}>
-                  {rec.vehiculos?.placa} - {rec.seguro || 'PARTICULAR'}
-                </option>
-              ))}
-            </select>
-            <select value={nuevaOT.empleado_id} onChange={e => setNuevaOT({...nuevaOT, empleado_id: e.target.value})} required style={{ padding: '10px' }}>
-              <option value="">Seleccione empleado...</option>
-              {empleados.filter(e => ['CHAPISTA', 'MECANICO'].includes(e.cargo)).map(emp => <option key={emp.id} value={emp.id}>{emp.nombre}</option>)}
-            </select>
+          <form onSubmit={crearOT} style={{ display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '650px' }}>
             
-            {/* SECCIÓN DEL SEGURO */}
+            {/* 1. VEHÍCULO */}
+            <div>
+              <label style={{ fontWeight: 'bold', fontSize: '14px' }}>1. Seleccionar Vehículo:</label>
+              <select value={nuevaOT.recepcion_id} onChange={e => setNuevaOT({...nuevaOT, recepcion_id: e.target.value})} required style={{ padding: '10px', width: '100%', marginTop: '5px' }}>
+                <option value="">Seleccione vehículo...</option>
+                {recepciones.map(rec => <option key={rec.id} value={rec.id}>{rec.vehiculos?.placa} - {rec.seguro || 'PARTICULAR'}</option>)}
+              </select>
+            </div>
+
+            {/* 2. SEGURO (Va arriba si aplica) */}
             <div style={{ background: '#f0f4ff', padding: '15px', borderRadius: '5px', border: '1px solid #d0dfff' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 'bold', cursor: 'pointer', marginBottom: '10px' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 'bold', cursor: 'pointer' }}>
                 <input type="checkbox" checked={nuevaOT.esSeguro} onChange={e => setNuevaOT({...nuevaOT, esSeguro: e.target.checked})} style={{ width: '18px', height: '18px' }} />
-                ¿El trabajo ingresa por Seguro?
+                2. ¿El trabajo ingresa por Seguro?
               </label>
               
               {nuevaOT.esSeguro && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '15px' }}>
                   <div>
-                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', color: '#475569' }}>Monto Aprobado por el Seguro (Bs.):</label>
-                    <input type="number" value={nuevaOT.montoSeguro} onChange={e => setNuevaOT({...nuevaOT, montoSeguro: e.target.value})} placeholder="Ej. 800" required style={{ width: '100%', padding: '8px', background: 'white', borderRadius: '5px', border: '1px solid #ccc' }} />
+                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>Monto Aprobado por el Seguro (Bs.):</label>
+                    <input type="number" value={nuevaOT.montoSeguro} onChange={e => setNuevaOT({...nuevaOT, montoSeguro: e.target.value})} placeholder="Ej. 5000" required style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }} />
                   </div>
                   <div>
-                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', color: '#475569' }}>Adjuntar Orden del Seguro (PDF o Imagen):</label>
-                    <input type="file" accept=".pdf,image/*" onChange={e => setArchivoSeguro(e.target.files[0])} style={{ width: '100%', padding: '8px', background: 'white', borderRadius: '5px', border: '1px solid #ccc' }} />
+                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>Adjuntar Orden del Seguro (PDF o Imagen):</label>
+                    <input type="file" accept=".pdf,image/*" onChange={e => setArchivoSeguro(e.target.files[0])} style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }} />
                   </div>
                 </div>
               )}
             </div>
 
-            <input type="date" value={nuevaOT.fecha_estimada_entrega} onChange={e => setNuevaOT({...nuevaOT, fecha_estimada_entrega: e.target.value})} style={{ padding: '10px' }} />
-            <textarea placeholder="Observaciones..." value={nuevaOT.observaciones} onChange={e => setNuevaOT({...nuevaOT, observaciones: e.target.value})} style={{ padding: '10px' }} />
+            {/* 3. MONTOS Y TRABAJADORES */}
+            <div style={{ border: '1px solid #ddd', padding: '15px', borderRadius: '8px' }}>
+              <h4 style={{ marginTop: 0, marginBottom: '15px', color: '#1e4b8f' }}>3. Asignación y Montos</h4>
+              
+              <div style={{ display: 'flex', gap: '10px', marginBottom: '15px' }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Trabajador Principal (Chapista/Mecánico):</label>
+                  <select value={nuevaOT.empleado_id} onChange={e => setNuevaOT({...nuevaOT, empleado_id: e.target.value})} required style={{ padding: '10px', width: '100%' }}>
+                    <option value="">Seleccione empleado...</option>
+                    {empleados.filter(e => ['CHAPISTA', 'MECANICO'].includes(e.cargo)).map(emp => <option key={emp.id} value={emp.id}>{emp.nombre}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              {/* BOTÓN PARA DERIVAR A RAMPLA */}
+              {!asignarRampla ? (
+                <button type="button" onClick={() => setAsignarRampla(true)} style={{ padding: '10px', background: '#f8fafc', color: '#475569', border: '1px dashed #94a3b8', borderRadius: '5px', fontWeight: 'bold', cursor: 'pointer', width: '100%', marginBottom: '15px' }}>
+                  + Añadir Ramplero al trabajo
+                </button>
+              ) : (
+                <div style={{ background: '#f0fdf4', padding: '15px', borderRadius: '8px', border: '1px solid #bbf7d0', marginBottom: '15px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <h4 style={{ margin: 0, color: '#166534', fontSize: '14px' }}>Trabajo Compartido / Rampla</h4>
+                    <button type="button" onClick={() => setAsignarRampla(false)} style={{ background: 'transparent', border: 'none', color: '#e74c3c', cursor: 'pointer', fontWeight: 'bold' }}>Quitar</button>
+                  </div>
+                  <div style={{ display: 'flex', gap: '10px' }}>
+                    <div style={{ flex: 1 }}>
+                      <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Asignar Ramplero:</label>
+                      <select value={nuevaOT.ramplero_id} onChange={e => setNuevaOT({...nuevaOT, ramplero_id: e.target.value})} required style={{ padding: '10px', width: '100%' }}>
+                        <option value="">Seleccione ramplero...</option>
+                        {empleados.filter(e => e.cargo === 'RAMPLERO' || e.cargo === 'CHAPISTA').map(emp => <option key={emp.id} value={emp.id}>{emp.nombre}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '10px' }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Monto para el Chapista (Bs.):</label>
+                  <input type="number" placeholder="0.00" value={nuevaOT.monto_chapista} onChange={e => setNuevaOT({...nuevaOT, monto_chapista: e.target.value})} style={{ padding: '10px', width: '100%', background: '#fffbeb', border: '1px solid #fcd34d' }} />
+                </div>
+                {asignarRampla && (
+                  <div style={{ flex: 1 }}>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Monto para el Ramplero (Bs.):</label>
+                    <input type="number" placeholder="0.00" value={nuevaOT.monto_ramplero} onChange={e => setNuevaOT({...nuevaOT, monto_ramplero: e.target.value})} style={{ padding: '10px', width: '100%', background: '#fffbeb', border: '1px solid #fcd34d' }} required />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 4. FECHAS Y OBSERVACIONES */}
+            <div>
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Fecha Tentativa de Entrega:</label>
+              <input type="date" value={nuevaOT.fecha_estimada_entrega} onChange={e => setNuevaOT({...nuevaOT, fecha_estimada_entrega: e.target.value})} style={{ padding: '10px', width: '100%', marginBottom: '15px' }} />
+              
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Observaciones de la Orden:</label>
+              <textarea placeholder="Observaciones iniciales..." value={nuevaOT.observaciones} onChange={e => setNuevaOT({...nuevaOT, observaciones: e.target.value})} style={{ padding: '10px', width: '100%', minHeight: '60px' }} />
+            </div>
             
-            <button type="submit" disabled={guardandoOT} style={{ padding: '10px', background: guardandoOT ? '#94a3b8' : '#27ae60', color: 'white', border: 'none', borderRadius: '5px', cursor: guardandoOT ? 'not-allowed' : 'pointer', fontWeight: 'bold' }}>
-              {guardandoOT ? '⏳ SUBIENDO Y GUARDANDO...' : 'Guardar Orden'}
+            <button type="submit" disabled={guardandoOT} style={{ padding: '12px', background: guardandoOT ? '#94a3b8' : '#27ae60', color: 'white', border: 'none', borderRadius: '5px', cursor: guardandoOT ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '16px' }}>
+              {guardandoOT ? '⏳ GUARDANDO...' : 'Guardar Orden'}
             </button>
           </form>
         </div>
       )}
 
+      {/* TABLA DE ÓRDENES */}
       <div style={{ background: 'white', padding: '20px', borderRadius: '8px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '15px' }}>
           <h3>Historial de Órdenes</h3>
@@ -219,7 +298,6 @@ export default function OrdenesTrabajo() {
               <th style={{ padding: '10px' }}>Vehículo</th>
               <th style={{ padding: '10px' }}>Asignado a</th>
               <th style={{ padding: '10px' }}>Seguro</th>
-              <th style={{ padding: '10px' }}>Total</th>
               <th style={{ padding: '10px' }}>Estado</th>
               <th style={{ padding: '10px' }}>Acción</th>
             </tr>
@@ -231,7 +309,6 @@ export default function OrdenesTrabajo() {
                 <td style={{ padding: '10px', fontWeight: 'bold' }}>{ot.vehiculos?.placa}</td>
                 <td style={{ padding: '10px' }}>{ot.empleados?.nombre}</td>
                 <td style={{ padding: '10px', color: '#1e4b8f', fontWeight: 'bold' }}>{ot.nombre_seguro || 'PARTICULAR'}</td>
-                <td style={{ padding: '10px' }}>Bs. {ot.monto_aprobado_seguro > 0 ? ot.monto_aprobado_seguro : ot.proforma_total}</td>
                 <td style={{ padding: '10px' }}>
                   <span style={{ padding: '3px 8px', background: ot.estado === 'FINALIZADO' ? '#27ae60' : (ot.estado === 'EN_PROCESO' ? '#f39c12' : '#3498db'), color: 'white', borderRadius: '3px', fontSize: '12px' }}>{ot.estado}</span>
                 </td>
@@ -256,18 +333,23 @@ export default function OrdenesTrabajo() {
               
               <div style={{ background: '#f9f9f9', padding: '15px', borderRadius: '5px', marginBottom: '20px' }}>
                 <p><strong>Seguro:</strong> {otSeleccionada.nombre_seguro || 'PARTICULAR'}</p>
-                <p><strong>Observación del Chapista:</strong> {otSeleccionada.observacion_chapista || 'Sin observaciones.'}</p>
                 <p><strong>Total Proforma:</strong> Bs. {otSeleccionada.proforma_total}</p>
                 {otSeleccionada.monto_aprobado_seguro > 0 && (
                   <p style={{ color: '#27ae60', fontWeight: 'bold' }}><strong>Monto Aprobado Seguro:</strong> Bs. {otSeleccionada.monto_aprobado_seguro}</p>
                 )}
+                <div style={{ display: 'flex', gap: '20px', marginTop: '10px', padding: '10px', background: '#e0f2fe', borderRadius: '5px' }}>
+                  <p style={{ margin: 0 }}><strong>Monto Chapista:</strong> Bs. {otSeleccionada.monto_chapista || 'No asignado'}</p>
+                  {otSeleccionada.monto_ramplero > 0 && (
+                    <p style={{ margin: 0 }}><strong>Monto Ramplero:</strong> Bs. {otSeleccionada.monto_ramplero}</p>
+                  )}
+                </div>
               </div>
 
               <h4>Estado de Fases:</h4>
               <ul style={{ listStyle: 'none', padding: 0, marginBottom: '30px' }}>
                 {detalleFases.map(fase => (
                   <li key={fase.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '10px', borderBottom: '1px solid #eee' }}>
-                    <span>{fase.nombre_fase}</span>
+                    <span>{fase.nombre_fase} <small style={{ color: '#666' }}>({fase.empleados?.nombre})</small></span>
                     <span style={{ fontWeight: 'bold', color: fase.estado === 'FINALIZADO' ? '#27ae60' : '#f39c12' }}>{fase.estado}</span>
                   </li>
                 ))}

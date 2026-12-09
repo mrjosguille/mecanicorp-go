@@ -242,7 +242,7 @@ export default function Proformas() {
                   <div style={{ fontSize: '16px', fontWeight: 'bold', marginTop: '5px' }}>
                     <strong>Nº </strong> 
                     {mostrarFormulario ? (
-                      <input type="text" value={proforma.numero_proforma} onChange={e => setProforma({...proforma, numero_proforma: e.target.value})} style={{ width: '100px', fontWeight: 'bold', fontSize: '16px', color: '#e74c3c' }} />
+                     <input type="text" value={proforma.numero_proforma} onChange={e => setProforma({...proforma, numero_proforma: e.target.value})} style={{ width: '150px', fontWeight: 'bold', fontSize: '22px', color: '#e74c3c', textAlign: 'center' }} />
                     ) : <span style={{ color: '#e74c3c' }}>{proformaSeleccionada?.numero_proforma}</span>}
                   </div>
                 </div>

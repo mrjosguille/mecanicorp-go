@@ -4,7 +4,6 @@ import { supabase } from '../supabaseClient';
 const AuthContext = createContext();
 
 export const AuthProvider = ({ children }) => {
-  // 1. Inicializamos leyendo del localStorage para que sea instantáneo
   const [session, setSession] = useState(() => {
     const savedSession = localStorage.getItem('mecanicorp_session');
     return savedSession ? JSON.parse(savedSession) : null;
@@ -15,10 +14,9 @@ export const AuthProvider = ({ children }) => {
     return savedPerfil ? JSON.parse(savedPerfil) : null;
   });
   
-   // FORZAMOS EL LOADING A FALSE PARA PROBAR
   const [loading, setLoading] = useState(false); 
 
-    useEffect(() => {
+  useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
       if (session) {
@@ -40,9 +38,8 @@ export const AuthProvider = ({ children }) => {
       }
     });
 
-    // ESTO ES CLAVE: Sin dependencias para que solo se ejecute una vez
     return () => subscription.unsubscribe();
-  }, []); // <--- Asegúrate de que este arreglo esté VACÍO
+  }, []);
 
   const fetchPerfil = async (userId) => {
     try {
@@ -63,13 +60,22 @@ export const AuthProvider = ({ children }) => {
     }
   };
 
-  const login = (email, password) => supabase.auth.signInWithPassword({ email, password });
+  const login = async (email, password) => {
+    const emailLimpio = email.toLowerCase();
+    const { data, error } = await supabase.auth.signInWithPassword({ email: emailLimpio, password });
+    if (data && data.session) {
+      localStorage.setItem('mecanicorp_session', JSON.stringify(data.session));
+    }
+    return { error };
+  };
   
-  const logout = () => {
+    const logout = () => {
     localStorage.removeItem('mecanicorp_session');
     localStorage.removeItem('mecanicorp_perfil');
     localStorage.removeItem('borrador_proforma');
-    return supabase.auth.signOut();
+    supabase.auth.signOut().then(() => {
+      window.location.href = '/login'; // Fuerza la recarga y te manda al login
+    });
   };
 
   return (

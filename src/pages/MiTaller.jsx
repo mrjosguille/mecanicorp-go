@@ -1,7 +1,10 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
 
+import { useAuth } from '../context/AuthContext'; // <-- NUEVO IMPORT
+
 export default function MiTaller() {
+  const { perfil } = useAuth(); // <-- TRAEMOS EL PERFIL REAL
   const [empleados, setEmpleados] = useState([]);
   const [empleadoSeleccionado, setEmpleadoSeleccionado] = useState('');
   const [ordenes, setOrdenes] = useState([]);
@@ -18,10 +21,46 @@ export default function MiTaller() {
   const [carrito, setCarrito] = useState([]);
   const [materialSeleccionado, setMaterialSeleccionado] = useState('');
   const [cantidad, setCantidad] = useState(1);
+      const [busquedaMaterial, setBusquedaMaterial] = useState('');
+  const [listaAbierta, setListaAbierta] = useState(false); // <-- NUEVO ESTADO
 
-  useEffect(() => {
+    useEffect(() => {
     cargarEmpleados();
   }, []);
+
+  useEffect(() => {
+    const handleClickFuera = (e) => {
+      if (!e.target.closest('.buscador-materiales')) {
+        setListaAbierta(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickFuera);
+    return () => document.removeEventListener('mousedown', handleClickFuera);
+  }, []);
+
+    useEffect(() => {
+    cargarEmpleados();
+  }, []);
+
+  useEffect(() => {
+    // Si el perfil es admin o gerente, los dejamos usar el simulador.
+    // Si es un trabajador normal, lo forzamos a su propio ID.
+    if (perfil && perfil.rol !== 'admin' && perfil.rol !== 'gerente') {
+      setEmpleadoSeleccionado(perfil.id);
+    }
+  }, [perfil]);
+
+    useEffect(() => {
+    cargarEmpleados();
+  }, []);
+
+  useEffect(() => {
+    // Si el perfil es admin o gerente, los dejamos usar el simulador.
+    // Si es un trabajador normal, lo forzamos a su propio ID.
+    if (perfil && perfil.rol !== 'admin' && perfil.rol !== 'gerente') {
+      setEmpleadoSeleccionado(perfil.id);
+    }
+  }, [perfil]);
 
   useEffect(() => {
     if (empleadoSeleccionado) {
@@ -39,23 +78,29 @@ export default function MiTaller() {
     if (data) setEmpleados(data);
   };
 
-  const cargarMisOrdenes = async (empId) => {
-    // Solo traemos las OTs que NO estén finalizadas ni cerradas
+      const cargarMisOrdenes = async (empId) => {
+    const empleadoActual = empleados.find(e => e.id === empId);
+    if (!empleadoActual) return;
+
+    // 1. Traemos las OTs del trabajador (sin importar el estado)
     const { data: ots } = await supabase.from('ordenes_trabajo')
       .select('*')
-      .eq('empleado_id', empId)
-      .not('estado', 'in', '("FINALIZADO","CERRADO")') 
+      .or(`empleado_id.eq.${empId},ramplero_id.eq.${empId}`)
       .order('fecha_asignacion', { ascending: false });
 
     if (ots && ots.length > 0) {
-      const ordenesCompletas = await Promise.all(ots.map(async (ot) => {
+      // 2. Filtramos: Mostramos si NO está cerrada, O si tiene una corrección pendiente
+      const otsFiltradas = await Promise.all(ots.map(async (ot) => {
+        const { data: fases } = await supabase.from('ot_fases')
+          .select('*')
+          .eq('ot_id', ot.id)
+          .or(`asignado_a.eq.${empId},asignado_a.is.null`); // Trae las del chapista o las que no tienen dueño
+
         const { data: veh } = await supabase.from('vehiculos').select('placa, marca, modelo').eq('id', ot.vehiculo_id).single();
-        const { data: fases } = await supabase.from('ot_fases').select('*').eq('ot_id', ot.id);
-        
-        const { data: materiales, error: errMat } = await supabase.from('ot_materiales').select('*').eq('ot_id', ot.id);
-        
+        const { data: materiales } = await supabase.from('ot_materiales').select('*').eq('ot_id', ot.id);
+
         let materialesConNombres = [];
-        if (materiales && !errMat) {
+        if (materiales) {
           materialesConNombres = await Promise.all(materiales.map(async (mat) => {
             let nombre = 'Material';
             if (mat.repuesto_id) {
@@ -71,7 +116,18 @@ export default function MiTaller() {
 
         return { ...ot, vehiculos: veh, ot_fases: fases || [], ot_materiales: materialesConNombres };
       }));
-      setOrdenes(ordenesCompletas);
+
+      // 3. EL FILTRO FINAL: Ocultar las CERRADAS y las FINALIZADAS (a menos que tengan corrección)
+      const ordenesParaMostrar = otsFiltradas.filter(ot => {
+        if (ot.estado === 'CERRADO') return false;
+        
+        const tieneCorreccion = ot.ot_fases.some(f => f.nombre_fase.includes('CORRECCION') && f.estado === 'PENDIENTE');
+        if (ot.estado === 'FINALIZADO' && !tieneCorreccion) return false;
+
+        return true;
+      });
+
+      setOrdenes(ordenesParaMostrar);
     } else {
       setOrdenes([]);
     }
@@ -82,6 +138,7 @@ export default function MiTaller() {
     setTipoSolicitud(tipo);
     setModalMaterialAbierto(true);
     setCarrito([]); 
+    setBusquedaMaterial('');
     setMaterialSeleccionado('');
     setCantidad(1);
     
@@ -117,19 +174,18 @@ export default function MiTaller() {
           setListaMaterialesFiltrada(repuestosConEstado);
         }
       }
-    } else {
+        } else {
+      // INSUMOS: Traemos todo el stock sin importar si ya se pidió
       const { data: insData } = await supabase.from('insumos_taller').select('id, nombre, stock_actual').gt('stock_actual', 0);
       if (insData) {
-        const insumosFormateados = insData
-          .filter(i => !insumosPedidosIds.includes(i.id)) // Filtramos los ya pedidos
-          .map(i => ({ ...i, disponible: true, id_fisico: i.id }));
+        const insumosFormateados = insData.map(i => ({ ...i, disponible: true, id_fisico: i.id }));
         setListaMaterialesOriginal(insumosFormateados);
         setListaMaterialesFiltrada(insumosFormateados);
       }
     }
   };
 
-  const agregarAlCarrito = () => {
+    const agregarAlCarrito = () => {
     const materialInfo = listaMaterialesFiltrada.find(m => m.id === materialSeleccionado);
     if (!materialInfo) return alert("Seleccione un material");
     if (!materialInfo.disponible) return alert("⛔ Este repuesto aún no ha llegado al almacén.");
@@ -144,6 +200,8 @@ export default function MiTaller() {
 
     setMaterialSeleccionado('');
     setCantidad(1);
+    setBusquedaMaterial(''); // <-- NUEVO: Limpia la caja de texto
+    setListaAbierta(false);  // <-- NUEVO: Cierra el desplegable
   };
 
   const eliminarDelCarrito = (index) => {
@@ -157,7 +215,11 @@ export default function MiTaller() {
 
     setCarrito(nuevoCarrito);
   };
-
+  // Esto filtra los materiales según lo que escribas en el buscador
+  const materialesFiltradosPorBusqueda = listaMaterialesFiltrada.filter(mat => {
+    const nombre = mat.descripcion || mat.nombre || '';
+    return nombre.toUpperCase().includes(busquedaMaterial.toUpperCase());
+  });
   const enviarSolicitudMultiple = async () => {
     if (carrito.length === 0) return alert("La canasta está vacía");
 
@@ -214,13 +276,15 @@ export default function MiTaller() {
   return (
     <div style={{ background: '#f8fafc', minHeight: '100vh', padding: '20px' }}>
       
-      <div style={{ background: '#fff', padding: '15px 20px', borderRadius: '12px', marginBottom: '25px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <span style={{ fontWeight: 'bold', color: '#475569', fontSize: '14px' }}>👤 Simulador de Login:</span>
-        <select value={empleadoSeleccionado} onChange={e => setEmpleadoSeleccionado(e.target.value)} style={{ padding: '10px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '14px', outline: 'none', cursor: 'pointer' }}>
-          <option value="">Seleccionar Trabajador...</option>
-          {empleados.map(emp => <option key={emp.id} value={emp.id}>{emp.nombre} ({emp.cargo})</option>)}
-        </select>
-      </div>
+            {(perfil?.rol === 'admin' || perfil?.rol === 'gerente') && (
+        <div style={{ background: '#fff', padding: '15px 20px', borderRadius: '12px', marginBottom: '25px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontWeight: 'bold', color: '#475569', fontSize: '14px' }}>👤 Simulador de Login (Solo Admin):</span>
+          <select value={empleadoSeleccionado} onChange={e => setEmpleadoSeleccionado(e.target.value)} style={{ padding: '10px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '14px', outline: 'none', cursor: 'pointer' }}>
+            <option value="">Seleccionar Trabajador...</option>
+            {empleados.map(emp => <option key={emp.id} value={emp.id}>{emp.nombre} ({emp.cargo})</option>)}
+          </select>
+        </div>
+      )}
 
       {!empleadoSeleccionado ? (
         <div style={{ textAlign: 'center', padding: '50px', color: '#94a3b8' }}>
@@ -286,7 +350,7 @@ export default function MiTaller() {
                   )}
 
                   <div style={{ display: 'flex', gap: '5px', marginBottom: '10px' }}>
-                    <input type="text" placeholder="Observación..." value={ot.observacion_chapista || ''} onChange={(e) => {
+                                        <input type="text" placeholder="Observación..." value={ot.observacion_chapista?.includes('RECHAZADO') ? '' : (ot.observacion_chapista || '')} onChange={(e) => {
                       const nuevas = ordenes.map(o => o.id === ot.id ? {...o, observacion_chapista: e.target.value} : o);
                       setOrdenes(nuevas);
                     }} style={{ flex: 1, padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '11px', background: '#fff', outline: 'none' }} />
@@ -321,15 +385,75 @@ export default function MiTaller() {
               {tipoSolicitud === 'REPUESTO' ? '📦 Pedir Repuestos' : '🛠️ Pedir Insumos'}
             </h3>
             
-            <div style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexDirection: 'column' }}>
-              <select value={materialSeleccionado} onChange={e => setMaterialSeleccionado(e.target.value)} style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '14px', outline: 'none' }}>
-                <option value="">Seleccionar {tipoSolicitud === 'REPUESTO' ? 'Repuesto' : 'Insumo'}...</option>
-                {listaMaterialesFiltrada.map(mat => (
-                  <option key={mat.id} value={mat.id} disabled={!mat.disponible}>
-                    {mat.disponible ? '🟢' : '🔴'} {mat.descripcion || mat.nombre} {!mat.disponible ? '(No ha llegado)' : ''}
-                  </option>
-                ))}
-              </select>
+                                               <div className="buscador-materiales" style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexDirection: 'column' }}>
+              
+              {/* CAJA PRINCIPAL DEL BUSCADOR */}
+              <div style={{ position: 'relative', width: '100%' }}>
+                <div 
+                  onClick={() => setListaAbierta(!listaAbierta)}
+                  style={{ 
+                    width: '100%', padding: '12px', borderRadius: listaAbierta ? '8px 8px 0 0' : '8px', 
+                    border: '1px solid #cbd5e1', background: '#f8fafc', 
+                    fontSize: '14px', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center'
+                  }}
+                >
+                  <span style={{ color: busquedaMaterial ? '#000' : '#64748b' }}>
+                    {busquedaMaterial || `Seleccionar ${tipoSolicitud === 'REPUESTO' ? 'Repuesto' : 'Insumo'}...`}
+                  </span>
+                  <span>▼</span>
+                </div>
+
+                {/* LISTA DESPLEGABLE CON BUSCADOR ADENTRO */}
+                {listaAbierta && (
+                  <div style={{ 
+                    position: 'absolute', top: '100%', left: 0, right: 0, 
+                    background: 'white', border: '1px solid #cbd5e1', borderTop: 'none', borderRadius: '0 0 8px 8px', 
+                    zIndex: 10, boxShadow: '0 4px 6px rgba(0,0,0,0.1)', overflow: 'hidden'
+                  }}>
+                    
+                    {/* INPUT DE BÚSQUEDA ADENTRO DE LA LISTA */}
+                    <div style={{ padding: '10px', background: '#f8fafc', borderBottom: '1px solid #eee' }}>
+                      <input 
+                        type="text" 
+                        placeholder="🔍 Escribir para buscar..." 
+                        value={busquedaMaterial} 
+                        onChange={e => setBusquedaMaterial(e.target.value)} 
+                        onClick={e => e.stopPropagation()} 
+                        style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc', outline: 'none', fontSize: '13px' }} 
+                        autoFocus
+                      />
+                    </div>
+
+                    {/* OPCIONES FILTRADAS */}
+                    <div style={{ maxHeight: '180px', overflowY: 'auto' }}>
+                      {materialesFiltradosPorBusqueda.length === 0 ? (
+                        <div style={{ padding: '10px', color: '#666', fontSize: '13px', textAlign: 'center' }}>No se encontraron resultados</div>
+                      ) : (
+                        materialesFiltradosPorBusqueda.map(mat => (
+                          <div 
+                            key={mat.id} 
+                                                      onClick={() => {
+                            if (!mat.disponible) return alert("⛔ Este repuesto aún no ha llegado al almacén.");
+                            setMaterialSeleccionado(mat.id);
+                            setBusquedaMaterial(''); // <-- Se queda vacío
+                            setListaAbierta(false); 
+                          }}
+                            style={{ 
+                              padding: '10px', cursor: mat.disponible ? 'pointer' : 'not-allowed', 
+                              borderBottom: '1px solid #eee', background: mat.disponible ? 'transparent' : '#f5f5f5', 
+                              color: mat.disponible ? 'black' : '#999', fontSize: '14px'
+                            }}
+                            onMouseEnter={(e) => { if(mat.disponible) e.target.style.background = '#f0f4ff'; }}
+                            onMouseLeave={(e) => { if(mat.disponible) e.target.style.background = 'transparent'; }}
+                          >
+                            {mat.disponible ? '🟢' : '🔴'} {mat.descripcion || mat.nombre} {!mat.disponible ? '(No ha llegado)' : ''}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
               <div style={{ display: 'flex', gap: '8px' }}>
                 <input type="number" min="1" value={cantidad} onChange={e => setCantidad(parseInt(e.target.value))} style={{ flex: 1, padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e1', textAlign: 'center', fontSize: '14px', outline: 'none' }} />
                 <button onClick={agregarAlCarrito} style={{ flex: 2, padding: '0 20px', background: '#3b82f6', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', fontSize: '14px' }}>Agregar al Carrito</button>

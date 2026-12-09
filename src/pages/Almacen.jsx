@@ -1,9 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { supabase } from '../supabaseClient';
+import { useAuth } from '../context/AuthContext'; // <-- NUEVO
 
 export default function Almacen() {
   // --- ROL DEL USUARIO (Simulación) ---
-  const [rolActual, setRolActual] = useState('ALMACENERO'); 
+  const { perfil } = useAuth(); // <-- NUEVO
+const [rolActual, setRolActual] = useState(
+  perfil?.rol === 'bodeguero' ? 'BODEGUERO' : 'ALMACENERO'
+); 
 
   // --- ESTADOS DE PESTAÑAS ---
   const [pestanaActiva, setPestanaActiva] = useState('REPUESTOS');
@@ -207,13 +211,11 @@ export default function Almacen() {
     const insumoActual = insumos.find(i => i.id === insumoSeleccionadoId);
     const nuevoStock = insumoActual.stock_actual + cant;
     
-    // 1. Actualizar Stock y Precio
     await supabase.from('insumos_taller').update({
       stock_actual: nuevoStock,
       precio_unitario: prec > 0 ? prec : insumoActual.precio_unitario
     }).eq('id', insumoSeleccionadoId);
 
-    // 2. Guardar en el historial
     await supabase.from('inventario_movimientos').insert([{
       insumo_id: insumoSeleccionadoId,
       tipo_movimiento: 'INGRESO',
@@ -236,11 +238,17 @@ export default function Almacen() {
     if (data) setHistorialRecepciones(data);
   };
 
-  const cargarSolicitudes = async () => {
+      const cargarSolicitudes = async () => {
     const { data: solData } = await supabase.from('ot_materiales').select('*').eq('estado', 'PENDIENTE');
+    
     if (solData && solData.length > 0) {
       const completas = await Promise.all(solData.map(async (sol) => {
-        const { data: ot } = await supabase.from('ordenes_trabajo').select('*, vehiculos(placa, marca, modelo), empleados(id, nombre)').eq('id', sol.ot_id).single();
+        // 1. Buscamos la Orden de Trabajo
+        const { data: ot } = await supabase.from('ordenes_trabajo')
+          .select('*, vehiculos(placa, marca, modelo), empleados!empleado_id(id, nombre)')
+          .eq('id', sol.ot_id)
+          .single();
+          
         let nombreMaterial = 'Material';
         let esInsumo = false;
         
@@ -251,21 +259,42 @@ export default function Almacen() {
           const { data: ins } = await supabase.from('insumos_taller').select('nombre').eq('id', sol.insumo_id).single();
           if (ins) { nombreMaterial = ins.nombre; esInsumo = true; }
         }
-        return { ...sol, ordenInfo: ot, nombreMaterial, esInsumo };
+
+        // 2. FORZAMOS LOS DATOS PARA EVITAR EL ERROR DE NULL
+        const vehiculoPlaca = ot?.vehiculos?.placa || 'SIN PLACA';
+        const empleadoNombre = ot?.empleados?.nombre || 'SIN ASIGNAR';
+
+        return { 
+          ...sol, 
+          ordenInfo: ot, // Guardamos el objeto original
+          nombreMaterial, 
+          esInsumo,
+          // Creamos propiedades planas para que la tabla las lea sin fallar
+          placaSegura: vehiculoPlaca, 
+          empleadoSeguro: empleadoNombre
+        };
       }));
       setSolicitudes(completas);
-    } else setSolicitudes([]);
+    } else {
+      setSolicitudes([]);
+    }
   };
 
-  const cargarHistorialEntregas = async () => {
+        const cargarHistorialEntregas = async () => {
     const { data: actasData } = await supabase.from('actas_entrega').select('*').order('fecha_entrega', { ascending: false });
     
     if (actasData && actasData.length > 0) {
       const completas = await Promise.all(actasData.map(async (acta) => {
+        // Buscamos los materiales de esta acta
         const { data: mats } = await supabase.from('ot_materiales').select('*').eq('acta_id', acta.id);
         
+        // Si no hay materiales vinculados, devolvemos el acta vacía para que no falle
+        if (!mats || mats.length === 0) {
+          return { ...acta, detalles: [], actaEsDeInsumo: false };
+        }
+
         const detalles = await Promise.all(mats.map(async (mat) => {
-            const { data: ot } = await supabase.from('ordenes_trabajo').select('*, vehiculos(placa), empleados(nombre)').eq('id', mat.ot_id).single();
+            const { data: ot } = await supabase.from('ordenes_trabajo').select('*, vehiculos(placa), empleados!empleado_id(nombre)').eq('id', mat.ot_id).single();
             let nombreMaterial = 'Material';
             let esInsumo = false;
 
@@ -301,20 +330,30 @@ export default function Almacen() {
     else setSeleccionadas([...seleccionadas, id]);
   };
 
-  const abrirEntregaMultiple = () => {
+    const abrirEntregaMultiple = () => {
     if (seleccionadas.length === 0) return alert("Seleccione al menos una solicitud.");
+    
     const solicitudesSeleccionadas = solicitudes.filter(s => seleccionadas.includes(s.id));
-    const empleadosIds = [...new Set(solicitudesSeleccionadas.map(s => s.ordenInfo.empleados.id))];
+    
+    // Validación segura con el signo de interrogación (?)
+    const empleadosIds = [...new Set(solicitudesSeleccionadas.map(s => s.ordenInfo?.empleados?.id).filter(Boolean))];
+    
+    if (empleadosIds.length === 0) return alert("⛔ Error: Los materiales seleccionados no tienen un empleado asignado en su Orden de Trabajo. Revisa la OT.");
     if (empleadosIds.length > 1) return alert("Seleccione solo materiales de un mismo empleado para firmar un acta.");
+    
     setModalEntregaAbierto(true);
     setFirmaDataUrl('');
     setTimeout(() => { if(canvasRef.current) canvasRef.current.getContext('2d').clearRect(0, 0, canvasRef.current.width, canvasRef.current.height); }, 100);
   };
 
-  const confirmarEntregaMultiple = async () => {
+    const confirmarEntregaMultiple = async () => {
     if (!firmaDataUrl) return alert("Se requiere la firma del chapista.");
+    
     const solicitudesSeleccionadas = solicitudes.filter(s => seleccionadas.includes(s.id));
-    const empleadoId = solicitudesSeleccionadas[0].ordenInfo.empleados.id;
+    // PROTECCIÓN AQUÍ: Usamos el signo ? para que no explote
+    const empleadoId = solicitudesSeleccionadas[0]?.ordenInfo?.empleados?.id;
+
+    if (!empleadoId) return alert("⛔ Error crítico: La Orden de Trabajo no tiene un empleado válido asignado.");
 
     const fileName = `firma_${Date.now()}.png`;
     const res = await fetch(firmaDataUrl);
@@ -328,7 +367,9 @@ export default function Almacen() {
     }
 
     const { data: actaData, error: actaError } = await supabase.from('actas_entrega').insert([{
-        empleado_id: empleadoId, entregado_por: rolActual, firma_receptor: urlFirma
+        empleado_id: empleadoId, 
+        entregado_por: rolActual, 
+        firma_receptor: urlFirma
     }]).select();
 
     if (actaError) return alert("Error al crear acta: " + actaError.message);
@@ -369,21 +410,38 @@ export default function Almacen() {
     return coincideEmpleado || coincidePlaca;
   });
 
+  const historialFiltrado = historialRecepciones.filter(h => {
+    const texto = filtroHistorial.toUpperCase();
+    return (
+      h.placa_vehiculo?.toUpperCase().includes(texto) ||
+      h.nombre_repuesto?.toUpperCase().includes(texto) ||
+      h.estado?.toUpperCase().includes(texto)
+    );
+  });
+
   return (
     <div>
-      {/* SELECTOR DE ROL (Simulación Login) */}
+            {/* SELECTOR DE ROL (Oculto para Miguel y Guido) */}
       <div style={{ background: '#fff', padding: '15px', borderRadius: '8px', marginBottom: '20px', boxShadow: '0 2px 5px rgba(0,0,0,0.1)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <h2 style={{ margin: 0 }}>Módulo de Inventario</h2>
-        <div>
-          <label style={{ fontWeight: 'bold', marginRight: '10px' }}>Simular Ingreso como:</label>
-          <select value={rolActual} onChange={e => setRolActual(e.target.value)} style={{ padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }}>
-            <option value="ALMACENERO">Almacenero (Repuestos)</option>
-            <option value="BODEGUERO">Bodeguero (Insumos)</option>
-          </select>
-        </div>
+        
+        {/* Solo el Admin y Gerente ven el simulador */}
+        {perfil?.rol === 'admin' || perfil?.rol === 'gerente' ? (
+          <div>
+            <label style={{ fontWeight: 'bold', marginRight: '10px' }}>Simular Ingreso como:</label>
+            <select value={rolActual} onChange={e => setRolActual(e.target.value)} style={{ padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }}>
+              <option value="ALMACENERO">Almacenero (Repuestos)</option>
+              <option value="BODEGUERO">Bodeguero (Insumos)</option>
+            </select>
+          </div>
+        ) : (
+          <div style={{ fontWeight: 'bold', color: '#1e4b8f' }}>
+            {perfil?.rol === 'bodeguero' ? 'Vista: Bodega de Insumos' : 'Vista: Almacén de Repuestos'}
+          </div>
+        )}
       </div>
 
-      {/* PESTAÑAS DINÁMICAS SEGÚN ROL */}
+      {/* PESTAÑAS */}
       <div style={{ display: 'flex', gap: '10px', marginBottom: '20px', flexWrap: 'wrap' }}>
         {rolActual === 'ALMACENERO' && (
           <>
@@ -395,7 +453,7 @@ export default function Almacen() {
           <button onClick={() => setPestanaActiva('INSUMOS')} style={{ padding: '10px 20px', background: pestanaActiva === 'INSUMOS' ? '#1e4b8f' : '#ccc', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontWeight: 'bold' }}>1. Bodega Insumos</button>
         )}
         <button onClick={() => setPestanaActiva('SOLICITUDES')} style={{ padding: '10px 20px', background: pestanaActiva === 'SOLICITUDES' ? '#1e4b8f' : '#ccc', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontWeight: 'bold' }}>2. Solicitudes Pendientes</button>
-<button onClick={() => setPestanaActiva('ENTREGAS')} style={{ padding: '10px 20px', background: pestanaActiva === 'ENTREGAS' ? '#1e4b8f' : '#ccc', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontWeight: 'bold' }}>3. Historial Entregas</button>
+        <button onClick={() => setPestanaActiva('ENTREGAS')} style={{ padding: '10px 20px', background: pestanaActiva === 'ENTREGAS' ? '#1e4b8f' : '#ccc', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontWeight: 'bold' }}>3. Historial Entregas</button>
       </div>
 
       {/* --- PESTAÑA: REPUESTOS --- */}
@@ -406,7 +464,11 @@ export default function Almacen() {
                 <label style={{ fontWeight: 'bold', display: 'block', marginBottom: '5px' }}>Buscar:</label>
                 <input type="text" placeholder="Placa, Proforma o Nombre..." value={busqueda} onChange={(e) => handleBusqueda(e.target.value)} style={{ width: '100%', padding: '12px', borderRadius: '5px', border: '2px solid #1e4b8f' }} />
             </div>
-            {resultadosBusqueda.length === 0 ? <p>No hay pendientes.</p> : (
+            {resultadosBusqueda.length === 0 ? (
+                <div style={{ padding: '40px', textAlign: 'center', background: '#f9f9f9', borderRadius: '8px', color: '#666' }}>
+                  <h3>No hay repuestos pendientes de recepción.</h3>
+                </div>
+            ) : (
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                     <thead><tr style={{ background: '#e0e7ff' }}><th style={{ padding: '10px', textAlign: 'left' }}>Placa</th><th style={{ padding: '10px', textAlign: 'left' }}>Repuesto</th><th style={{ padding: '10px', textAlign: 'center' }}>Acción</th></tr></thead>
                     <tbody>{resultadosBusqueda.map(rep => (<tr key={rep.id} style={{ borderBottom: '1px solid #ddd' }}><td style={{ padding: '10px', fontWeight: 'bold' }}>{rep.placa}</td><td style={{ padding: '10px' }}>{rep.descripcion}</td><td style={{ padding: '10px', textAlign: 'center' }}><button onClick={() => abrirModalRecepcion(rep)} style={{ padding: '5px 10px', background: '#27ae60', color: 'white', border: 'none', borderRadius: '3px', cursor: 'pointer' }}>Recibir</button></td></tr>))}</tbody>
@@ -415,7 +477,7 @@ export default function Almacen() {
          </div>
       )}
 
-      {/* --- PESTAÑA: INSUMOS (NUEVO DISEÑO) --- */}
+      {/* --- PESTAÑA: INSUMOS --- */}
       {pestanaActiva === 'INSUMOS' && rolActual === 'BODEGUERO' && (
         <div style={{ background: 'white', padding: '20px', borderRadius: '8px' }}>
           
@@ -426,11 +488,9 @@ export default function Almacen() {
             </button>
           </div>
 
-          {/* FORMULARIO DE INGRESO */}
           <div style={{ background: '#f0fdf4', padding: '15px', borderRadius: '8px', border: '1px solid #bbf7d0', marginBottom: '20px' }}>
             <h4 style={{ marginTop: 0, color: '#166534' }}>📦 Registrar Ingreso de Mercadería</h4>
             <form onSubmit={registrarIngreso} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-              
               <div style={{ flex: 2, minWidth: '200px' }}>
                 <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Seleccionar Insumo:</label>
                 <select value={insumoSeleccionadoId} onChange={e => {
@@ -442,22 +502,18 @@ export default function Almacen() {
                   {insumos.map(ins => <option key={ins.id} value={ins.id}>{ins.nombre} (Stock: {ins.stock_actual})</option>)}
                 </select>
               </div>
-
               <div style={{ flex: 1, minWidth: '80px' }}>
                 <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Cant. que llega:</label>
                 <input type="number" min="1" placeholder="0" value={cantidadIngreso} onChange={e => setCantidadIngreso(e.target.value)} style={{ padding: '8px', width: '100%' }} required />
               </div>
-
               <div style={{ flex: 1, minWidth: '80px' }}>
                 <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Precio (Bs.):</label>
                 <input type="number" placeholder="0.00" value={precioIngreso} onChange={e => setPrecioIngreso(e.target.value)} style={{ padding: '8px', width: '100%' }} />
               </div>
-
               <button type="submit" style={{ padding: '9px 20px', background: '#27ae60', color: 'white', border: 'none', borderRadius: '5px', fontWeight: 'bold', height: '38px' }}>Registrar Ingreso</button>
             </form>
           </div>
 
-          {/* TABLA DE CATÁLOGO */}
           <h4>Catálogo Actual y Alertas</h4>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', marginBottom: '30px' }}>
             <thead>
@@ -485,7 +541,6 @@ export default function Almacen() {
             </tbody>
           </table>
 
-          {/* HISTORIAL DE MOVIMIENTOS */}
           <h4>Últimos Movimientos de Bodega</h4>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
             <thead>
@@ -509,7 +564,6 @@ export default function Almacen() {
               ))}
             </tbody>
           </table>
-
         </div>
       )}
 
@@ -517,10 +571,20 @@ export default function Almacen() {
       {pestanaActiva === 'INVENTARIO' && rolActual === 'ALMACENERO' && (
         <div style={{ background: 'white', padding: '20px', borderRadius: '8px' }}>
           <h3>Historial de Repuestos Recibidos</h3>
-          <input type="text" placeholder="🔍 Buscar..." value={filtroHistorial} onChange={(e) => setFiltroHistorial(e.target.value)} style={{ padding: '10px', width: '300px', borderRadius: '5px', border: '1px solid #ccc', marginBottom: '15px' }} />
+          <input type="text" placeholder="🔍 Buscar por Placa, Repuesto o Estado..." value={filtroHistorial} onChange={(e) => setFiltroHistorial(e.target.value)} style={{ padding: '10px', width: '300px', borderRadius: '5px', border: '1px solid #ccc', marginBottom: '15px' }} />
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
             <thead><tr style={{ background: '#eee' }}><th style={{ padding: '10px' }}>Fecha</th><th style={{ padding: '10px' }}>Placa</th><th style={{ padding: '10px' }}>Repuesto</th><th style={{ padding: '10px' }}>Estado</th></tr></thead>
-            <tbody>{historialRecepciones.map(h => (<tr key={h.id} style={{ borderBottom: '1px solid #ddd' }}><td style={{ padding: '10px' }}>{new Date(h.fecha).toLocaleDateString()}</td><td style={{ padding: '10px' }}>{h.placa_vehiculo}</td><td style={{ padding: '10px' }}>{h.nombre_repuesto}</td><td style={{ padding: '10px' }}>{h.estado}</td></tr>))}</tbody>
+            <tbody>
+              {historialFiltrado.map(h => (
+                <tr key={h.id} style={{ borderBottom: '1px solid #ddd' }}>
+                  <td style={{ padding: '10px' }}>{new Date(h.fecha).toLocaleDateString()}</td>
+                  <td style={{ padding: '10px' }}>{h.placa_vehiculo}</td>
+                  <td style={{ padding: '10px' }}>{h.nombre_repuesto}</td>
+                  <td style={{ padding: '10px' }}>{h.estado}</td>
+                </tr>
+              ))}
+              {historialFiltrado.length === 0 && <tr><td colSpan="4" style={{ padding: '20px', textAlign: 'center' }}>No se encontraron resultados.</td></tr>}
+            </tbody>
           </table>
         </div>
       )}
@@ -534,7 +598,7 @@ export default function Almacen() {
             <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
                 <input 
                     type="text" 
-                    placeholder="🔍 Buscar por Placa, Chapista o Material..." 
+                    placeholder="🔍 Buscar por Placa, Trabajador o Material..." 
                     value={filtroSolicitudes} 
                     onChange={e => setFiltroSolicitudes(e.target.value)} 
                     style={{ padding: '10px', width: '300px', borderRadius: '5px', border: '1px solid #ccc', fontSize: '14px' }} 
@@ -549,21 +613,26 @@ export default function Almacen() {
             </div>
           </div>
           
-          <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
-            <thead><tr style={{ background: '#eee' }}><th style={{ padding: '10px' }}></th><th style={{ padding: '10px' }}>Vehículo</th><th style={{ padding: '10px' }}>Chapista</th><th style={{ padding: '10px' }}>Material</th><th style={{ padding: '10px' }}>Cant.</th></tr></thead>
-            <tbody>
-              {solicitudesFiltradasPorTexto.map(sol => (
-                <tr key={sol.id} style={{ borderBottom: '1px solid #ddd', background: seleccionadas.includes(sol.id) ? '#f0fff4' : 'white' }}>
-                  <td style={{ padding: '10px' }}><input type="checkbox" checked={seleccionadas.includes(sol.id)} onChange={() => toggleSeleccion(sol.id)} style={{ transform: 'scale(1.5)', cursor: 'pointer' }} /></td>
-                  <td style={{ padding: '10px', fontWeight: 'bold' }}>{sol.ordenInfo?.vehiculos?.placa}</td>
-                  <td style={{ padding: '10px' }}>{sol.ordenInfo?.empleados?.nombre}</td>
-                  <td style={{ padding: '10px' }}>{sol.nombreMaterial}</td>
-                  <td style={{ padding: '10px' }}>{sol.cantidad_solicitada}</td>
-                </tr>
-              ))}
-              {solicitudesFiltradasPorTexto.length === 0 && <tr><td colSpan="5" style={{ padding: '20px', textAlign: 'center' }}>No hay solicitudes que coincidan.</td></tr>}
-            </tbody>
-          </table>
+          {solicitudesFiltradasPorTexto.length === 0 ? (
+            <div style={{ padding: '40px', textAlign: 'center', background: '#f9f9f9', borderRadius: '8px', color: '#666' }}>
+              <h3>No hay solicitudes pendientes.</h3>
+            </div>
+          ) : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+              <thead><tr style={{ background: '#eee' }}><th style={{ padding: '10px' }}></th><th style={{ padding: '10px' }}>Vehículo</th><th style={{ padding: '10px' }}>Trabajador</th><th style={{ padding: '10px' }}>Material</th><th style={{ padding: '10px' }}>Cant.</th></tr></thead>
+              <tbody>
+                {solicitudesFiltradasPorTexto.map(sol => (
+                  <tr key={sol.id} style={{ borderBottom: '1px solid #ddd', background: seleccionadas.includes(sol.id) ? '#f0fff4' : 'white' }}>
+                    <td style={{ padding: '10px' }}><input type="checkbox" checked={seleccionadas.includes(sol.id)} onChange={() => toggleSeleccion(sol.id)} style={{ transform: 'scale(1.5)', cursor: 'pointer' }} /></td>
+                    <td style={{ padding: '10px', fontWeight: 'bold' }}>{sol.placaSegura}</td>
+<td style={{ padding: '10px' }}>{sol.empleadoSeguro}</td>
+                    <td style={{ padding: '10px' }}>{sol.nombreMaterial}</td>
+                    <td style={{ padding: '10px' }}>{sol.cantidad_solicitada}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       )}
 
@@ -574,35 +643,40 @@ export default function Almacen() {
             <h3>Historial de Entregas (Actas)</h3>
             <input 
                 type="text" 
-                placeholder="🔍 Buscar por Placa o Chapista..." 
+                placeholder="🔍 Buscar por Placa o Trabajador..." 
                 value={filtroEntregas} 
                 onChange={e => setFiltroEntregas(e.target.value)} 
                 style={{ padding: '10px', width: '300px', borderRadius: '5px', border: '1px solid #ccc', fontSize: '14px' }} 
             />
           </div>
 
-          {historialEntregasFiltrado.map(acta => (
-              <div key={acta.id} style={{ border: '1px solid #ddd', borderRadius: '8px', marginBottom: '15px', overflow: 'hidden' }}>
-                  <div style={{ background: '#f0f4ff', padding: '10px 15px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div>
-                          <strong>Acta #{acta.id.slice(0,6)}</strong> - Entregado a: <strong>{acta.detalles[0]?.empleado}</strong> - Fecha: {new Date(acta.fecha_entrega).toLocaleString()}
-                      </div>
-                      <button onClick={() => { setFirmaUrlSeleccionada(acta.firma_receptor); setModalFirmaAbierto(true); }} style={{ padding: '5px 10px', background: '#3498db', color: 'white', border: 'none', borderRadius: '3px', cursor: 'pointer' }}>Ver Firma</button>
-                  </div>
-                  <div style={{ padding: '10px 15px' }}>
-                      <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px' }}>
-                          {acta.detalles.map(d => (
-                              <li key={d.id}>{d.placa} - {d.cantidad_solicitada}x {d.nombreMaterial}</li>
-                          ))}
-                      </ul>
-                  </div>
-              </div>
-          ))}
-          {historialEntregasFiltrado.length === 0 && <p>No se encontraron entregas.</p>}
+          {historialEntregasFiltrado.length === 0 ? (
+            <div style={{ padding: '40px', textAlign: 'center', background: '#f9f9f9', borderRadius: '8px', color: '#666' }}>
+              <h3>No hay entregas registradas.</h3>
+            </div>
+          ) : (
+            historialEntregasFiltrado.map(acta => (
+                <div key={acta.id} style={{ border: '1px solid #ddd', borderRadius: '8px', marginBottom: '15px', overflow: 'hidden' }}>
+                    <div style={{ background: '#f0f4ff', padding: '10px 15px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div>
+                            <strong>Acta #{acta.id.slice(0,6)}</strong> - Entregado a: <strong>{acta.detalles[0]?.empleado}</strong> - Fecha: {new Date(acta.fecha_entrega).toLocaleString()}
+                        </div>
+                        <button onClick={() => { setFirmaUrlSeleccionada(acta.firma_receptor); setModalFirmaAbierto(true); }} style={{ padding: '5px 10px', background: '#3498db', color: 'white', border: 'none', borderRadius: '3px', cursor: 'pointer' }}>Ver Firma</button>
+                    </div>
+                    <div style={{ padding: '10px 15px' }}>
+                        <ul style={{ margin: 0, paddingLeft: '20px', fontSize: '13px' }}>
+                            {acta.detalles.map(d => (
+                                <li key={d.id}>{d.placa} - {d.cantidad_solicitada}x {d.nombreMaterial}</li>
+                            ))}
+                        </ul>
+                    </div>
+                </div>
+            ))
+          )}
         </div>
       )}
 
-      {/* MODAL DE RECEPCIÓN DE REPUESTOS */}
+      {/* MODAL DE RECEPCIÓN */}
       {repuestoSeleccionado && (
         <div style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000 }}>
           <div style={{ background: 'white', padding: '30px', borderRadius: '8px', width: '450px' }}>

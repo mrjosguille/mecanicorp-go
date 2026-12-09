@@ -24,23 +24,32 @@ export default function ControlCalidad() {
     cargarDatos();
   }, [pestanaActiva]);
 
-  const cargarDatos = async () => {
+    const cargarDatos = async () => {
     // 1. Cargamos los pendientes (OTs finalizadas que no tienen control)
-    const { data: ots } = await supabase.from('ordenes_trabajo')
-      .select(`*, vehiculos (placa, marca, modelo), empleados (nombre), recepciones (cliente_nombre)`)
+    const { data: ots, error: errOts } = await supabase.from('ordenes_trabajo')
+      .select(`*, vehiculos (placa, marca, modelo), empleados!empleado_id (nombre), recepciones (cliente_nombre)`)
       .eq('estado', 'FINALIZADO');
 
-    const { data: controles } = await supabase.from('control_calidad').select('*').order('fecha_evaluacion', { ascending: false });
+    if (errOts) console.error("Error buscando OTs finalizadas:", errOts);
+
+    const { data: controles, error: errCtrl } = await supabase.from('control_calidad').select('*').order('fecha_evaluacion', { ascending: false });
     
+    if (errCtrl) console.error("Error buscando controles:", errCtrl);
+
     if (ots && controles) {
       const controlesIds = controles.map(c => c.ot_id);
       const pendientes = ots.filter(ot => !controlesIds.includes(ot.id));
+      
+      console.log("1. OTs FINALIZADAS en BD:", ots);
+      console.log("2. Controles ya hechos:", controles);
+      console.log("3. Pendientes que deberían mostrarse:", pendientes);
+
       setOrdenesPendientes(pendientes);
 
       // 2. Preparamos el historial con los datos de la OT
       const historialCompleto = await Promise.all(controles.map(async (ctrl) => {
         const { data: ot } = await supabase.from('ordenes_trabajo')
-          .select(`*, vehiculos(placa, marca, modelo), empleados(nombre)`)
+          .select(`*, vehiculos(placa, marca, modelo), empleados!empleado_id(nombre)`)
           .eq('id', ctrl.ot_id).single();
         return { ...ctrl, ordenInfo: ot };
       }));
@@ -85,19 +94,20 @@ export default function ControlCalidad() {
 
     // 2. Si NO se aprueba, la OT vuelve a "EN_PROCESO" y se genera una sola fase de corrección
     if (!todoOk) {
-      // Borramos las fases viejas para que no se acumulen
+            // 1. Borramos las fases viejas para que no se acumulen
       await supabase.from('ot_fases').delete().eq('ot_id', otSeleccionada.id);
       
-      // Creamos la fase única de corrección
-      await supabase.from('ot_fases').insert([{
+      // 2. Creamos la fase única de corrección (Evitando duplicados)
+      await supabase.from('ot_fases').upsert({
         ot_id: otSeleccionada.id,
         nombre_fase: 'CORRECCION DE OBSERVACIONES',
-        estado: 'PENDIENTE'
-      }]);
+        estado: 'PENDIENTE',
+        asignado_a: otSeleccionada.empleado_id
+      }, { onConflict: 'ot_id,nombre_fase' });
 
-      // Actualizamos la OT con la observación en rojo y reseteamos el avance a 0
+            // Actualizamos la OT con la observación y volvemos al taller
       await supabase.from('ordenes_trabajo').update({ 
-        estado: 'EN_PROCESO',
+        estado: 'EN_PROCESO', // <-- ESTO ES CLAVE para que vuelva a Mi Taller
         avance: 0,
         observacion_chapista: `RECHAZADO EN CALIDAD: ${observaciones.toUpperCase()}`
       }).eq('id', otSeleccionada.id);

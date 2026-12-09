@@ -1,0 +1,1022 @@
+
+
+        return { ...ot, vehiculos: veh, ot_fases: fases || [], ot_materiales: materialesConNombres };
+      }));
+
+      // 3. EL FILTRO FINAL: Ocultar las CERRADAS y las FINALIZADAS (a menos que tengan corrección)
+      const ordenesParaMostrar = otsFiltradas.filter(ot => {
+        if (ot.estado === 'CERRADO') return false;
+        
+        const tieneCorreccion = ot.ot_fases.some(f => f.nombre_fase.includes('CORRECCION') && f.estado === 'PENDIENTE');
+        if (ot.estado === 'FINALIZADO' && !tieneCorreccion) return false;
+
+        return true;
+      });
+
+      setOrdenes(ordenesParaMostrar);
+    } else {
+      setOrdenes([]);
+    }
+  };
+
+  const abrirModalMaterial = async (ot, tipo) => {
+    setOtSeleccionada(ot);
+    setTipoSolicitud(tipo);
+    setModalMaterialAbierto(true);
+    setCarrito([]); 
+    setBusquedaMaterial('');
+    setMaterialSeleccionado('');
+    setCantidad(1);
+    
+    // OBTENER MATERIALES YA PEDIDOS PARA ESTA OT
+    const { data: pedidosActuales } = await supabase.from('ot_materiales').select('repuesto_id, insumo_id').eq('ot_id', ot.id);
+    const repuestosPedidosIds = pedidosActuales?.filter(p => p.repuesto_id).map(p => p.repuesto_id) || [];
+    const insumosPedidosIds = pedidosActuales?.filter(p => p.insumo_id).map(p => p.insumo_id) || [];
+
+    if (tipo === 'REPUESTO') {
+      const { data: profData } = await supabase.from('proformas').select('id, numero_proforma').eq('vehiculo_id', ot.vehiculo_id).order('fecha', { ascending: false }).limit(1);
+      
+      if (profData && profData.length > 0) {
+        const { data: repData } = await supabase.from('proforma_repuestos_solicitados').select('id, descripcion').eq('proforma_id', profData[0].id);
+        const { data: llegadas } = await supabase.from('recepcion_repuestos').select('id, nombre_repuesto').eq('numero_proforma', profData[0].numero_proforma).neq('estado', 'RECHAZADO');
+        
+        if (repData) {
+          const repuestosConEstado = repData
+            .filter(rep => {
+                // Verificamos si este repuesto ya fue pedido. Si la llegada física existe, comparamos por su ID físico
+                const llegada = llegadas?.find(l => l.nombre_repuesto.toUpperCase() === rep.descripcion.toUpperCase());
+                const idFisico = llegada ? llegada.id : null;
+                return !repuestosPedidosIds.includes(idFisico); // Solo lo mostramos si NO está en la lista de pedidos
+            })
+            .map(rep => {
+              const llegada = llegadas?.find(l => l.nombre_repuesto.toUpperCase() === rep.descripcion.toUpperCase());
+              return { 
+                ...rep, 
+                id_fisico: llegada ? llegada.id : null, 
+                disponible: !!llegada 
+              };
+            });
+          setListaMaterialesOriginal(repuestosConEstado);
+          setListaMaterialesFiltrada(repuestosConEstado);
+        }
+      }
+        } else {
+      // INSUMOS: Traemos todo el stock sin importar si ya se pidió
+      const { data: insData } = await supabase.from('insumos_taller').select('id, nombre, stock_actual').gt('stock_actual', 0);
+      if (insData) {
+        const insumosFormateados = insData.map(i => ({ ...i, disponible: true, id_fisico: i.id }));
+        setListaMaterialesOriginal(insumosFormateados);
+        setListaMaterialesFiltrada(insumosFormateados);
+      }
+    }
+  };
+
+    const agregarAlCarrito = () => {
+    const materialInfo = listaMaterialesFiltrada.find(m => m.id === materialSeleccionado);
+    if (!materialInfo) return alert("Seleccione un material");
+    if (!materialInfo.disponible) return alert("⛔ Este repuesto aún no ha llegado al almacén.");
+
+    const nombre = materialInfo.descripcion || materialInfo.nombre;
+    const idParaGuardar = materialInfo.id_fisico; 
+
+    setCarrito([...carrito, { id: idParaGuardar, nombre, cantidad, tipo: tipoSolicitud }]);
+    
+    const nuevaLista = listaMaterialesFiltrada.filter(m => m.id !== materialInfo.id);
+    setListaMaterialesFiltrada(nuevaLista);
+
+    setMaterialSeleccionado('');
+    setCantidad(1);
+    setBusquedaMaterial(''); // <-- NUEVO: Limpia la caja de texto
+    setListaAbierta(false);  // <-- NUEVO: Cierra el desplegable
+  };
+
+  const eliminarDelCarrito = (index) => {
+    const nuevoCarrito = [...carrito];
+    const itemEliminado = nuevoCarrito.splice(index, 1)[0];
+    
+    const materialOriginal = listaMaterialesOriginal.find(m => m.id_fisico === itemEliminado.id);
+    if (materialOriginal) {
+      setListaMaterialesFiltrada([...listaMaterialesFiltrada, materialOriginal]);
+    }
+
+    setCarrito(nuevoCarrito);
+  };
+  // Esto filtra los materiales según lo que escribas en el buscador
+  const materialesFiltradosPorBusqueda = listaMaterialesFiltrada.filter(mat => {
+    const nombre = mat.descripcion || mat.nombre || '';
+    return nombre.toUpperCase().includes(busquedaMaterial.toUpperCase());
+  });
+  const enviarSolicitudMultiple = async () => {
+    if (carrito.length === 0) return alert("La canasta está vacía");
+
+    const solicitudes = carrito.map(item => ({
+      ot_id: otSeleccionada.id,
+      repuesto_id: item.tipo === 'REPUESTO' ? item.id : null,
+      insumo_id: item.tipo === 'INSUMO' ? item.id : null,
+      cantidad_solicitada: item.cantidad
+    }));
+
+    const { error } = await supabase.from('ot_materiales').insert(solicitudes);
+    if (error) return alert("Error: " + error.message);
+
+    alert(`¡Se enviaron ${carrito.length} solicitudes al Almacén!`);
+    setModalMaterialAbierto(false);
+    cargarMisOrdenes(empleadoSeleccionado);
+  };
+
+  const cambiarEstadoFase = async (faseId, nuevoEstado, otId) => {
+    await supabase.from('ot_fases').update({ 
+      estado: nuevoEstado,
+      fecha_inicio: nuevoEstado === 'EN_PROCESO' ? new Date().toISOString() : null,
+      fecha_fin: nuevoEstado === 'FINALIZADO' ? new Date().toISOString() : null
+    }).eq('id', faseId);
+
+    const { data: fasesActuales } = await supabase.from('ot_fases').select('estado').eq('ot_id', otId);
+    if (fasesActuales) {
+      const nuevoAvance = Math.round((fasesActuales.filter(f => f.estado === 'FINALIZADO').length / fasesActuales.length) * 100);
+      const nuevoEstadoOT = nuevoAvance === 100 ? 'FINALIZADO' : 'EN_PROCESO';
+      await supabase.from('ordenes_trabajo').update({ avance: nuevoAvance, estado: nuevoEstadoOT }).eq('id', otId);
+    }
+    cargarMisOrdenes(empleadoSeleccionado);
+  };
+
+  const agregarObservacion = async (otId, texto) => {
+    await supabase.from('ordenes_trabajo').update({ observacion_chapista: texto.toUpperCase() }).eq('id', otId);
+    alert("Observación guardada");
+  };
+
+  const styles = {
+    card: { background: '#fff', borderRadius: '10px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', marginBottom: '12px', overflow: 'hidden', border: '1px solid #e1e8ed' },
+    headerCard: { padding: '12px 15px', borderBottom: '1px solid #f0f0f0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
+    placa: { margin: 0, color: '#1e293b', fontSize: '16px', fontWeight: '800', letterSpacing: '0.5px' },
+    modelo: { fontSize: '11px', color: '#64748b', marginTop: '0px' },
+    avanceNum: { fontSize: '18px', fontWeight: '900', color: '#10b981' },
+    faseRow: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 15px', borderBottom: '1px solid #f8fafc' },
+    faseNombre: { fontSize: '12px', fontWeight: '600', color: '#334155' },
+    btnIniciar: { padding: '4px 12px', background: '#eff6ff', color: '#3b82f6', border: 'none', borderRadius: '15px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' },
+    btnTerminar: { padding: '4px 12px', background: '#ecfdf5', color: '#10b981', border: 'none', borderRadius: '15px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' },
+    btnPedirRepuesto: { flex: 1, padding: '8px', background: '#fef3c7', color: '#d97706', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '3px' },
+    btnPedirInsumo: { flex: 1, padding: '8px', background: '#f3e8ff', color: '#9333ea', border: 'none', borderRadius: '6px', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '3px' }
+  };
+
+  return (
+    <div style={{ background: '#f8fafc', minHeight: '100vh', padding: '20px' }}>
+      
+            {(perfil?.rol === 'admin' || perfil?.rol === 'gerente') && (
+        <div style={{ background: '#fff', padding: '15px 20px', borderRadius: '12px', marginBottom: '25px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontWeight: 'bold', color: '#475569', fontSize: '14px' }}>👤 Simulador de Login (Solo Admin):</span>
+          <select value={empleadoSeleccionado} onChange={e => setEmpleadoSeleccionado(e.target.value)} style={{ padding: '10px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#f8fafc', fontSize: '14px', outline: 'none', cursor: 'pointer' }}>
+            <option value="">Seleccionar Trabajador...</option>
+            {empleados.map(emp => <option key={emp.id} value={emp.id}>{emp.nombre} ({emp.cargo})</option>)}
+          </select>
+        </div>
+      )}
+
+      {!empleadoSeleccionado ? (
+        <div style={{ textAlign: 'center', padding: '50px', color: '#94a3b8' }}>
+          <h3>Selecciona un usuario para ver sus tareas</h3>
+        </div>
+      ) : ordenes.length === 0 ? (
+        <div style={{ textAlign: 'center', padding: '50px', color: '#94a3b8' }}>
+          <h3>No hay vehículos asignados a este trabajador</h3>
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(350px, 1fr))', gap: '15px', maxWidth: '1200px', margin: '0 auto' }}>
+          
+          <div style={{ gridColumn: '1 / -1', background: cargoActual === 'MECANICO' ? '#e0f2fe' : '#fce7f3', padding: '10px 20px', borderRadius: '8px', marginBottom: '5px', color: cargoActual === 'MECANICO' ? '#0369a1' : '#be185d', fontWeight: 'bold', textAlign: 'center' }}>
+            Flujo de Trabajo: {cargoActual}
+          </div>
+
+          {ordenes.map(ot => {
+            const avance = ot.ot_fases.length === 0 ? 0 : Math.round((ot.ot_fases.filter(f => f.estado === 'FINALIZADO').length / ot.ot_fases.length) * 100);
+            
+            return (
+              <div key={ot.id} style={styles.card}>
+                
+                <div style={styles.headerCard}>
+                  <div>
+                    <h3 style={styles.placa}>🚘 {ot.vehiculos?.placa}</h3>
+                    <div style={styles.modelo}>{ot.vehiculos?.marca} {ot.vehiculos?.modelo}</div>
+                  </div>
+                  <div style={{ textAlign: 'right' }}>
+                    <div style={styles.avanceNum}>{avance}%</div>
+                    <div style={{ width: '80px', height: '6px', background: '#e2e8f0', borderRadius: '3px', marginTop: '5px', overflow: 'hidden' }}>
+                      <div style={{ width: `${avance}%`, height: '100%', background: avance === 100 ? '#10b981' : '#3b82f6', transition: 'width 0.3s' }}></div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  {ot.ot_fases.map(fase => (
+                    <div key={fase.id} style={styles.faseRow}>
+                      <span style={{ ...styles.faseNombre, color: fase.estado === 'FINALIZADO' ? '#10b981' : '#334155' }}>
+                        {fase.estado === 'FINALIZADO' ? '✅' : (fase.estado === 'EN_PROCESO' ? '🔄' : '⏳')} {fase.nombre_fase}
+                      </span>
+                      
+                      {fase.estado === 'PENDIENTE' && (
+                        <button onClick={() => cambiarEstadoFase(fase.id, 'EN_PROCESO', ot.id)} style={styles.btnIniciar}>▶ Iniciar</button>
+                      )}
+                      {fase.estado === 'EN_PROCESO' && (
+                        <button onClick={() => cambiarEstadoFase(fase.id, 'FINALIZADO', ot.id)} style={styles.btnTerminar}>✔ Terminar</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{ padding: '10px 15px', background: '#f8fafc' }}>
+                  <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
+                    <button onClick={() => abrirModalMaterial(ot, 'REPUESTO')} style={styles.btnPedirRepuesto}>📦 Repuestos</button>
+                    <button onClick={() => abrirModalMaterial(ot, 'INSUMO')} style={styles.btnPedirInsumo}>🛠️ Insumos</button>
+                  </div>
+
+                  {ot.observacion_chapista && ot.observacion_chapista.includes('RECHAZADO') && (
+                    <div style={{ background: '#f8d7da', color: '#721c24', padding: '8px', borderRadius: '5px', marginBottom: '8px', fontWeight: 'bold', fontSize: '12px' }}>
+                      ⚠️ {ot.observacion_chapista}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', gap: '5px', marginBottom: '10px' }}>
+                                        <input type="text" placeholder="Observación..." value={ot.observacion_chapista?.includes('RECHAZADO') ? '' : (ot.observacion_chapista || '')} onChange={(e) => {
+                      const nuevas = ordenes.map(o => o.id === ot.id ? {...o, observacion_chapista: e.target.value} : o);
+                      setOrdenes(nuevas);
+                    }} style={{ flex: 1, padding: '6px 10px', border: '1px solid #cbd5e1', borderRadius: '6px', fontSize: '11px', background: '#fff', outline: 'none' }} />
+                    <button onClick={() => agregarObservacion(ot.id, ot.observacion_chapista)} style={{ padding: '6px 12px', background: '#1e293b', color: '#fff', border: 'none', borderRadius: '6px', fontSize: '11px', fontWeight: 'bold', cursor: 'pointer' }}>Guardar</button>
+                  </div>
+
+                  {ot.ot_materiales.length > 0 && (
+                    <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '8px' }}>
+                      <span style={{ fontSize: '10px', fontWeight: 'bold', color: '#94a3b8', textTransform: 'uppercase' }}>Solicitudes:</span>
+                      <ul style={{ margin: '4px 0 0 0', paddingLeft: '15px', fontSize: '11px', color: '#475569' }}>
+                        {ot.ot_materiales.map(mat => (
+                          <li key={mat.id}>
+                            {mat.cantidad_solicitada}x {mat.nombreMaterial} 
+                            <span style={{ float: 'right', fontWeight: 'bold', color: mat.estado === 'ENTREGADO' ? '#10b981' : '#f59e0b' }}>{mat.estado}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* MODAL DE SOLICITUD */}
+      {modalMaterialAbierto && (
+        <div style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: 'rgba(15, 23, 42, 0.6)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 1000, backdropFilter: 'blur(3px)' }}>
+          <div style={{ background: '#fff', padding: '25px', borderRadius: '16px', width: '90%', maxWidth: '450px', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)' }}>
+            <h3 style={{ margin: '0 0 20px 0', color: '#1e293b', fontSize: '20px' }}>
+              {tipoSolicitud === 'REPUESTO' ? '📦 Pedir Repuestos' : '🛠️ Pedir Insumos'}
+            </h3>
+            
+                                               <div className="buscador-materiales" style={{ display: 'flex', gap: '8px', marginBottom: '20px', flexDirection: 'column' }}>
+              
+              {/* CAJA PRINCIPAL DEL BUSCADOR */}
+              <div style={{ position: 'relative', width: '100%' }}>
+                <div 
+                  onClick={() => setListaAbierta(!listaAbierta)}
+                  style={{ 
+                    width: '100%', padding: '12px', borderRadius: listaAbierta ? '8px 8px 0 0' : '8px', 
+                    border: '1px solid #cbd5e1', background: '#f8fafc', 
+                    fontSize: '14px', cursor: 'pointer', display: 'flex', justifyContent: 'space-between', alignItems: 'center'
+                  }}
+                >
+                  <span style={{ color: busquedaMaterial ? '#000' : '#64748b' }}>
+                    {busquedaMaterial || `Seleccionar ${tipoSolicitud === 'REPUESTO' ? 'Repuesto' : 'Insumo'}...`}
+                  </span>
+                  <span>▼</span>
+                </div>
+
+                {/* LISTA DESPLEGABLE CON BUSCADOR ADENTRO */}
+                {listaAbierta && (
+                  <div style={{ 
+                    position: 'absolute', top: '100%', left: 0, right: 0, 
+                    background: 'white', border: '1px solid #cbd5e1', borderTop: 'none', borderRadius: '0 0 8px 8px', 
+                    zIndex: 10, boxShadow: '0 4px 6px rgba(0,0,0,0.1)', overflow: 'hidden'
+                  }}>
+                    
+                    {/* INPUT DE BÚSQUEDA ADENTRO DE LA LISTA */}
+                    <div style={{ padding: '10px', background: '#f8fafc', borderBottom: '1px solid #eee' }}>
+                      <input 
+                        type="text" 
+                        placeholder="🔍 Escribir para buscar..." 
+                        value={busquedaMaterial} 
+                        onChange={e => setBusquedaMaterial(e.target.value)} 
+                        onClick={e => e.stopPropagation()} 
+                        style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc', outline: 'none', fontSize: '13px' }} 
+                        autoFocus
+                      />
+                    </div>
+
+                    {/* OPCIONES FILTRADAS */}
+                    <div style={{ maxHeight: '180px', overflowY: 'auto' }}>
+                      {materialesFiltradosPorBusqueda.length === 0 ? (
+                        <div style={{ padding: '10px', color: '#666', fontSize: '13px', textAlign: 'center' }}>No se encontraron resultados</div>
+                      ) : (
+                        materialesFiltradosPorBusqueda.map(mat => (
+                          <div 
+                            key={mat.id} 
+                                                      onClick={() => {
+                            if (!mat.disponible) return alert("⛔ Este repuesto aún no ha llegado al almacén.");
+                            setMaterialSeleccionado(mat.id);
+                            setBusquedaMaterial(''); // <-- Se queda vacío
+                            setListaAbierta(false); 
+                          }}
+                            style={{ 
+                              padding: '10px', cursor: mat.disponible ? 'pointer' : 'not-allowed', 
+                              borderBottom: '1px solid #eee', background: mat.disponible ? 'transparent' : '#f5f5f5', 
+                              color: mat.disponible ? 'black' : '#999', fontSize: '14px'
+                            }}
+                            onMouseEnter={(e) => { if(mat.disponible) e.target.style.background = '#f0f4ff'; }}
+                            onMouseLeave={(e) => { if(mat.disponible) e.target.style.background = 'transparent'; }}
+                          >
+                            {mat.disponible ? '🟢' : '🔴'} {mat.descripcion || mat.nombre} {!mat.disponible ? '(No ha llegado)' : ''}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <input type="number" min="1" value={cantidad} onChange={e => setCantidad(parseInt(e.target.value))} style={{ flex: 1, padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e1', textAlign: 'center', fontSize: '14px', outline: 'none' }} />
+                <button onClick={agregarAlCarrito} style={{ flex: 2, padding: '0 20px', background: '#3b82f6', color: '#fff', border: 'none', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer', fontSize: '14px' }}>Agregar al Carrito</button>
+              </div>
+            </div>
+
+            <div style={{ background: '#f8fafc', borderRadius: '12px', padding: '15px', maxHeight: '200px', overflowY: 'auto', marginBottom: '25px', border: '1px solid #e2e8f0' }}>
+              <span style={{ fontSize: '12px', fontWeight: 'bold', color: '#94a3b8', display: 'block', marginBottom: '10px' }}>LISTA DE SOLICITUD ({carrito.length})</span>
+              {carrito.length === 0 ? (
+                <p style={{ fontSize: '13px', color: '#94a3b8', textAlign: 'center', margin: '20px 0' }}>Aún no has agregado materiales.</p>
+              ) : (
+                <ul style={{ margin: 0, padding: 0, listStyle: 'none' }}>
+                  {carrito.map((item, index) => (
+                    <li key={index} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 0', borderBottom: '1px solid #e2e8f0', fontSize: '14px', color: '#334155' }}>
+                      <span><strong style={{ color: '#3b82f6' }}>{item.cantidad}x</strong> {item.nombre}</span>
+                      <button onClick={() => eliminarDelCarrito(index)} style={{ background: 'transparent', color: '#ef4444', border: 'none', cursor: 'pointer', fontSize: '16px' }}>×</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button onClick={() => setModalMaterialAbierto(false)} style={{ flex: 1, padding: '14px', cursor: 'pointer', border: '1px solid #cbd5e1', borderRadius: '8px', background: '#fff', fontWeight: 'bold', color: '#64748b' }}>Cancelar</button>
+              <button onClick={enviarSolicitudMultiple} disabled={carrito.length === 0} style={{ flex: 2, padding: '14px', background: carrito.length === 0 ? '#cbd5e1' : '#10b981', color: '#fff', border: 'none', borderRadius: '8px', cursor: carrito.length === 0 ? 'not-allowed' : 'pointer', fontWeight: 'bold', boxShadow: carrito.length > 0 ? '0 4px 10px rgba(16, 185, 129, 0.3)' : 'none' }}>
+                Enviar Solicitud ({carrito.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}import { useState, useEffect } from 'react';
+import { supabase } from '../supabaseClient';
+
+export default function OrdenesTrabajo() {
+  const [recepciones, setRecepciones] = useState([]);
+  const [empleados, setEmpleados] = useState([]);
+  const [ordenesCreadas, setOrdenesCreadas] = useState([]);
+  const [mostrarFormulario, setMostrarFormulario] = useState(false);
+  
+  const [busqueda, setBusqueda] = useState('');
+  const [otSeleccionada, setOtSeleccionada] = useState(null);
+  const [detalleFases, setDetalleFases] = useState([]);
+  
+  const [nuevoGasto, setNuevoGasto] = useState({ descripcion: '', monto: '' });
+  const [gastosExtra, setGastosExtra] = useState([]); 
+
+  // NUEVOS ESTADOS PARA LA ASIGNACIÓN MÚLTIPLE
+  const [nuevaOT, setNuevaOT] = useState({ 
+    recepcion_id: '', 
+    empleado_id: '', 
+    ramplero_id: '',
+    monto_chapista: '',
+    monto_ramplero: '',
+    fecha_estimada_entrega: '', 
+    observaciones: '', 
+    esSeguro: false, 
+    montoSeguro: '' 
+  });
+  const [asignarRampla, setAsignarRampla] = useState(false);
+    
+  const [archivoSeguro, setArchivoSeguro] = useState(null);
+  const [guardandoOT, setGuardandoOT] = useState(false); 
+
+  useEffect(() => {
+    cargarDatos();
+  }, []);
+
+    const cargarDatos = async () => {
+    // 1. Cargar Recepciones
+    const { data: recData } = await supabase.from('recepciones').select(`id, cliente_nombre, vehiculo_id, seguro, vehiculos (placa, marca, modelo)`);
+    const { data: otData } = await supabase.from('ordenes_trabajo').select('recepcion_id');
+    const recepcionesConOT = otData?.map(ot => ot.recepcion_id) || [];
+    if (recData) setRecepciones(recData.filter(rec => !recepcionesConOT.includes(rec.id)));
+
+    // 2. Cargar Empleados
+    const { data: empData } = await supabase.from('empleados').select('id, nombre, cargo');
+    if (empData) setEmpleados(empData);
+
+        // 3. Cargar Órdenes (Aquí le decimos que use el ID del chapista)
+    const { data: ordenesData, error } = await supabase.from('ordenes_trabajo')
+      .select(`*, vehiculos (placa, marca, modelo), empleados!empleado_id (nombre)`)
+      .order('fecha_asignacion', { ascending: false });
+      
+    if (error) {
+      console.error("Error cargando órdenes:", error);
+      alert("Hubo un error al cargar las órdenes. Revisa la consola.");
+    } else if (ordenesData) {
+      console.log("Órdenes encontradas:", ordenesData); // Para que veas en la consola si llegan
+      setOrdenesCreadas(ordenesData);
+    }
+  };
+
+  const crearOT = async (e) => {
+    e.preventDefault();
+    if (!nuevaOT.recepcion_id || !nuevaOT.empleado_id) return alert("Seleccione vehículo y empleado principal");
+    
+    setGuardandoOT(true);
+
+    const recepcion = recepciones.find(r => r.id === nuevaOT.recepcion_id);
+    const empleado = empleados.find(emp => emp.id === nuevaOT.empleado_id);
+    const ramplero = asignarRampla ? empleados.find(emp => emp.id === nuevaOT.ramplero_id) : null;
+
+    const { data: proforma } = await supabase.from('proformas').select('total').eq('vehiculo_id', recepcion.vehiculo_id).order('fecha', { ascending: false }).limit(1);
+    const totalProforma = proforma && proforma.length > 0 ? proforma[0].total : 0;
+
+    let urlSeguro = null;
+    
+    // Subida del archivo del seguro
+    if (nuevaOT.esSeguro && archivoSeguro) {
+      const fileExt = archivoSeguro.name.split('.').pop();
+      const fileName = `seguro_${Date.now()}.${fileExt}`;
+      const { error: uploadError } = await supabase.storage.from('recepciones_fotos').upload(fileName, archivoSeguro);
+      
+      if (!uploadError) {
+        const { data: urlData } = await supabase.storage.from('recepciones_fotos').getPublicUrl(fileName);
+        urlSeguro = urlData.publicUrl;
+      } else {
+        alert("Error al subir el archivo del seguro: " + uploadError.message);
+        setGuardandoOT(false);
+        return;
+      }
+    }
+
+    // Creamos la OT con la división de montos
+    const { data: otGuardada, error } = await supabase.from('ordenes_trabajo').insert([{
+      recepcion_id: nuevaOT.recepcion_id, 
+      vehiculo_id: recepcion.vehiculo_id, 
+      empleado_id: nuevaOT.empleado_id,
+      ramplero_id: asignarRampla ? nuevaOT.ramplero_id : null,
+      monto_chapista: parseFloat(nuevaOT.monto_chapista) || totalProforma,
+      monto_ramplero: asignarRampla ? (parseFloat(nuevaOT.monto_ramplero) || 0) : 0,
+      fecha_estimada_entrega: nuevaOT.fecha_estimada_entrega || null, 
+      observaciones: nuevaOT.observaciones.toUpperCase(), 
+      proforma_total: totalProforma,
+      archivo_seguro_url: urlSeguro,
+      nombre_seguro: recepcion.seguro,
+      monto_aprobado_seguro: nuevaOT.esSeguro ? parseFloat(nuevaOT.montoSeguro) || 0 : 0 
+    }]).select();
+
+    if (error) {
+      alert("Error: " + error.message);
+      setGuardandoOT(false);
+      return;
+    }
+
+    // LÓGICA DE FASES DIVIDIDAS
+    let fasesAInsertar = [];
+    
+    // Fases del Chapista / Mecánico
+    if (empleado.cargo === 'MECANICO') {
+      fasesAInsertar.push(...['DIAGNOSTICO', 'PRESUPUESTO', 'REPARACION', 'PRUEBA'].map(fase => ({ ot_id: otGuardada[0].id, nombre_fase: fase, estado: 'PENDIENTE', asignado_a: nuevaOT.empleado_id })));
+    } else {
+      fasesAInsertar.push(...['CHAPERIO', 'PREPARADO', 'PINTURA', 'PULIDO', 'ARMADO', 'LAVADO'].map(fase => ({ ot_id: otGuardada[0].id, nombre_fase: fase, estado: 'PENDIENTE', asignado_a: nuevaOT.empleado_id })));
+    }
+
+    // Fases del Ramplero (Si se asignó)
+    if (asignarRampla && ramplero) {
+      fasesAInsertar.push(
+        { ot_id: otGuardada[0].id, nombre_fase: 'INICIO RAMPLA', estado: 'PENDIENTE', asignado_a: ramplero.id },
+        { ot_id: otGuardada[0].id, nombre_fase: 'FIN RAMPLA', estado: 'PENDIENTE', asignado_a: ramplero.id }
+      );
+    }
+
+    // Insertamos todas las fases juntas
+    if (fasesAInsertar.length > 0) {
+      await supabase.from('ot_fases').insert(fasesAInsertar);
+    }
+
+    alert("¡Orden creada exitosamente!");
+    
+    setMostrarFormulario(false);
+    setNuevaOT({ recepcion_id: '', empleado_id: '', ramplero_id: '', monto_chapista: '', monto_ramplero: '', fecha_estimada_entrega: '', observaciones: '', esSeguro: false, montoSeguro: '' });
+    setAsignarRampla(false);
+    setArchivoSeguro(null);
+    setGuardandoOT(false); 
+    cargarDatos();
+  };
+
+  const abrirDetalle = async (ot) => {
+    setOtSeleccionada(ot);
+    const { data: fases } = await supabase.from('ot_fases').select('*, empleados(nombre)').eq('ot_id', ot.id);
+    setDetalleFases(fases || []);
+
+    const { data: gastos } = await supabase.from('ot_gastos').select('*').eq('ot_id', ot.id).order('fecha', { ascending: false });
+    setGastosExtra(gastos || []);
+  };
+
+  const agregarGasto = async () => {
+    if (!nuevoGasto.descripcion || !nuevoGasto.monto) return alert("Complete los datos del gasto");
+    
+    const { error } = await supabase.from('ot_gastos').insert([{
+      ot_id: otSeleccionada.id,
+      descripcion: nuevoGasto.descripcion.toUpperCase(),
+      monto: parseFloat(nuevoGasto.monto)
+    }]);
+
+    if (error) return alert("Error al guardar gasto: " + error.message);
+    
+    setNuevoGasto({ descripcion: '', monto: '' });
+    abrirDetalle(otSeleccionada);
+  };
+
+  const ordenesFiltradas = ordenesCreadas.filter(ot => {
+    const texto = busqueda.toUpperCase();
+    return ot.vehiculos?.placa?.toUpperCase().includes(texto);
+  });
+
+  return (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', marginBottom: '20px' }}>
+        <button onClick={() => setMostrarFormulario(true)} style={{ padding: '10px 20px', background: '#1e4b8f', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontSize: '16px', fontWeight: 'bold' }}>
+          + Asignar Nueva Orden
+        </button>
+      </div>
+
+            {mostrarFormulario && (
+        <div style={{ background: 'white', padding: '20px', borderRadius: '8px', marginBottom: '20px' }}>
+          <h3>Nueva Asignación</h3>
+          <form onSubmit={crearOT} style={{ display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '650px' }}>
+            
+            {/* 1. VEHÍCULO */}
+            <div>
+              <label style={{ fontWeight: 'bold', fontSize: '14px' }}>1. Seleccionar Vehículo:</label>
+              <select value={nuevaOT.recepcion_id} onChange={e => setNuevaOT({...nuevaOT, recepcion_id: e.target.value})} required style={{ padding: '10px', width: '100%', marginTop: '5px' }}>
+                <option value="">Seleccione vehículo...</option>
+                {recepciones.map(rec => <option key={rec.id} value={rec.id}>{rec.vehiculos?.placa} - {rec.seguro || 'PARTICULAR'}</option>)}
+              </select>
+            </div>
+
+            {/* 2. SEGURO (Va arriba si aplica) */}
+            <div style={{ background: '#f0f4ff', padding: '15px', borderRadius: '5px', border: '1px solid #d0dfff' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 'bold', cursor: 'pointer' }}>
+                <input type="checkbox" checked={nuevaOT.esSeguro} onChange={e => setNuevaOT({...nuevaOT, esSeguro: e.target.checked})} style={{ width: '18px', height: '18px' }} />
+                2. ¿El trabajo ingresa por Seguro?
+              </label>
+              
+              {nuevaOT.esSeguro && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '15px' }}>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>Monto Aprobado por el Seguro (Bs.):</label>
+                    <input type="number" value={nuevaOT.montoSeguro} onChange={e => setNuevaOT({...nuevaOT, montoSeguro: e.target.value})} placeholder="Ej. 5000" required style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }} />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '5px', fontSize: '13px', fontWeight: 'bold' }}>Adjuntar Orden del Seguro (PDF o Imagen):</label>
+                    <input type="file" accept=".pdf,image/*" onChange={e => setArchivoSeguro(e.target.files[0])} style={{ width: '100%', padding: '8px', borderRadius: '5px', border: '1px solid #ccc' }} />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 3. MONTOS Y TRABAJADORES */}
+            <div style={{ border: '1px solid #ddd', padding: '15px', borderRadius: '8px' }}>
+              <h4 style={{ marginTop: 0, marginBottom: '15px', color: '#1e4b8f' }}>3. Asignación y Montos</h4>
+              
+              <div style={{ display: 'flex', gap: '10px', marginBottom: '15px' }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Trabajador Principal (Chapista/Mecánico):</label>
+                  <select value={nuevaOT.empleado_id} onChange={e => setNuevaOT({...nuevaOT, empleado_id: e.target.value})} required style={{ padding: '10px', width: '100%' }}>
+                    <option value="">Seleccione empleado...</option>
+                    {empleados.filter(e => ['CHAPISTA', 'MECANICO'].includes(e.cargo)).map(emp => <option key={emp.id} value={emp.id}>{emp.nombre}</option>)}
+                  </select>
+                </div>
+              </div>
+
+              {/* BOTÓN PARA DERIVAR A RAMPLA */}
+              {!asignarRampla ? (
+                <button type="button" onClick={() => setAsignarRampla(true)} style={{ padding: '10px', background: '#f8fafc', color: '#475569', border: '1px dashed #94a3b8', borderRadius: '5px', fontWeight: 'bold', cursor: 'pointer', width: '100%', marginBottom: '15px' }}>
+                  + Añadir Ramplero al trabajo
+                </button>
+              ) : (
+                <div style={{ background: '#f0fdf4', padding: '15px', borderRadius: '8px', border: '1px solid #bbf7d0', marginBottom: '15px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                    <h4 style={{ margin: 0, color: '#166534', fontSize: '14px' }}>Trabajo Compartido / Rampla</h4>
+                    <button type="button" onClick={() => setAsignarRampla(false)} style={{ background: 'transparent', border: 'none', color: '#e74c3c', cursor: 'pointer', fontWeight: 'bold' }}>Quitar</button>
+                  </div>
+                  <div style={{ display: 'flex', gap: '10px' }}>
+                    <div style={{ flex: 1 }}>
+                      <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Asignar Ramplero:</label>
+                      <select value={nuevaOT.ramplero_id} onChange={e => setNuevaOT({...nuevaOT, ramplero_id: e.target.value})} required style={{ padding: '10px', width: '100%' }}>
+                        <option value="">Seleccione ramplero...</option>
+                        {empleados.filter(e => e.cargo === 'RAMPLERO' || e.cargo === 'CHAPISTA').map(emp => <option key={emp.id} value={emp.id}>{emp.nombre}</option>)}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: '10px' }}>
+                <div style={{ flex: 1 }}>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Monto para el Chapista (Bs.):</label>
+                  <input type="number" placeholder="0.00" value={nuevaOT.monto_chapista} onChange={e => setNuevaOT({...nuevaOT, monto_chapista: e.target.value})} style={{ padding: '10px', width: '100%', background: '#fffbeb', border: '1px solid #fcd34d' }} />
+                </div>
+                {asignarRampla && (
+                  <div style={{ flex: 1 }}>
+                    <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Monto para el Ramplero (Bs.):</label>
+                    <input type="number" placeholder="0.00" value={nuevaOT.monto_ramplero} onChange={e => setNuevaOT({...nuevaOT, monto_ramplero: e.target.value})} style={{ padding: '10px', width: '100%', background: '#fffbeb', border: '1px solid #fcd34d' }} required />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 4. FECHAS Y OBSERVACIONES */}
+            <div>
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Fecha Tentativa de Entrega:</label>
+              <input type="date" value={nuevaOT.fecha_estimada_entrega} onChange={e => setNuevaOT({...nuevaOT, fecha_estimada_entrega: e.target.value})} style={{ padding: '10px', width: '100%', marginBottom: '15px' }} />
+              
+              <label style={{ display: 'block', fontSize: '12px', fontWeight: 'bold', marginBottom: '5px' }}>Observaciones de la Orden:</label>
+              <textarea placeholder="Observaciones iniciales..." value={nuevaOT.observaciones} onChange={e => setNuevaOT({...nuevaOT, observaciones: e.target.value})} style={{ padding: '10px', width: '100%', minHeight: '60px' }} />
+            </div>
+            
+            <button type="submit" disabled={guardandoOT} style={{ padding: '12px', background: guardandoOT ? '#94a3b8' : '#27ae60', color: 'white', border: 'none', borderRadius: '5px', cursor: guardandoOT ? 'not-allowed' : 'pointer', fontWeight: 'bold', fontSize: '16px' }}>
+              {guardandoOT ? '⏳ GUARDANDO...' : 'Guardar Orden'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* TABLA DE ÓRDENES */}
+      <div style={{ background: 'white', padding: '20px', borderRadius: '8px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '15px' }}>
+          <h3>Historial de Órdenes</h3>
+          <input type="text" placeholder="🔍 Buscar por Placa..." value={busqueda} onChange={e => setBusqueda(e.target.value)} style={{ padding: '10px', width: '300px', borderRadius: '5px', border: '1px solid #ccc' }} />
+        </div>
+        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+          <thead>
+            <tr style={{ background: '#eee' }}>
+              <th style={{ padding: '10px' }}>Fecha</th>
+              <th style={{ padding: '10px' }}>Vehículo</th>
+              <th style={{ padding: '10px' }}>Asignado a</th>
+              <th style={{ padding: '10px' }}>Seguro</th>
+              <th style={{ padding: '10px' }}>Estado</th>
+              <th style={{ padding: '10px' }}>Acción</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ordenesFiltradas.map(ot => (
+              <tr key={ot.id} style={{ borderBottom: '1px solid #ddd' }}>
+                <td style={{ padding: '10px' }}>{new Date(ot.fecha_asignacion).toLocaleDateString()}</td>
+                <td style={{ padding: '10px', fontWeight: 'bold' }}>{ot.vehiculos?.placa}</td>
+                <td style={{ padding: '10px' }}>{ot.empleados?.nombre}</td>
+                <td style={{ padding: '10px', color: '#1e4b8f', fontWeight: 'bold' }}>{ot.nombre_seguro || 'PARTICULAR'}</td>
+                <td style={{ padding: '10px' }}>
+                  <span style={{ padding: '3px 8px', background: ot.estado === 'FINALIZADO' ? '#27ae60' : (ot.estado === 'EN_PROCESO' ? '#f39c12' : '#3498db'), color: 'white', borderRadius: '3px', fontSize: '12px' }}>{ot.estado}</span>
+                </td>
+                <td style={{ padding: '10px' }}><button onClick={() => abrirDetalle(ot)} style={{ padding: '5px 10px', background: '#3498db', color: 'white', border: 'none', borderRadius: '3px', cursor: 'pointer' }}>Ver Detalle</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {/* PANEL DE DETALLE */}
+      {otSeleccionada && (
+        <div style={{ position: 'fixed', top: 0, left: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,0.5)', display: 'flex', justifyContent: 'flex-end', zIndex: 1000 }}>
+          <div style={{ background: 'white', width: '100%', maxWidth: '700px', height: '100%', display: 'flex', flexDirection: 'column', boxShadow: '-5px 0 15px rgba(0,0,0,0.1)' }}>
+            
+            <div style={{ padding: '20px 30px', borderBottom: '1px solid #eee', display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#fff', zIndex: 10 }}>
+              <h3 style={{ margin: 0, color: '#1e4b8f' }}>Detalle OT: {otSeleccionada.vehiculos?.placa}</h3>
+              <button onClick={() => setOtSeleccionada(null)} style={{ background: '#e74c3c', color: 'white', border: 'none', borderRadius: '5px', padding: '8px 15px', cursor: 'pointer', fontWeight: 'bold' }}>Cerrar</button>
+            </div>
+
+            <div style={{ padding: '30px', overflowY: 'auto', flex: 1 }}>
+              
+              <div style={{ background: '#f9f9f9', padding: '15px', borderRadius: '5px', marginBottom: '20px' }}>
+                <p><strong>Seguro:</strong> {otSeleccionada.nombre_seguro || 'PARTICULAR'}</p>
+                <p><strong>Total Proforma:</strong> Bs. {otSeleccionada.proforma_total}</p>
+                {otSeleccionada.monto_aprobado_seguro > 0 && (
+                  <p style={{ color: '#27ae60', fontWeight: 'bold' }}><strong>Monto Aprobado Seguro:</strong> Bs. {otSeleccionada.monto_aprobado_seguro}</p>
+                )}
+                <div style={{ display: 'flex', gap: '20px', marginTop: '10px', padding: '10px', background: '#e0f2fe', borderRadius: '5px' }}>
+                  <p style={{ margin: 0 }}><strong>Monto Chapista:</strong> Bs. {otSeleccionada.monto_chapista || 'No asignado'}</p>
+                  {otSeleccionada.monto_ramplero > 0 && (
+                    <p style={{ margin: 0 }}><strong>Monto Ramplero:</strong> Bs. {otSeleccionada.monto_ramplero}</p>
+                  )}
+                </div>
+              </div>
+
+              <h4>Estado de Fases:</h4>
+              <ul style={{ listStyle: 'none', padding: 0, marginBottom: '30px' }}>
+                {detalleFases.map(fase => (
+                  <li key={fase.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '10px', borderBottom: '1px solid #eee' }}>
+                    <span>{fase.nombre_fase} <small style={{ color: '#666' }}>({fase.empleados?.nombre})</small></span>
+                    <span style={{ fontWeight: 'bold', color: fase.estado === 'FINALIZADO' ? '#27ae60' : '#f39c12' }}>{fase.estado}</span>
+                  </li>
+                ))}
+              </ul>
+
+              <h4 style={{ borderTop: '2px solid #1e4b8f', paddingTop: '20px', color: '#1e4b8f' }}>Registrar Gastos Extra:</h4>
+              <div style={{ display: 'flex', gap: '5px', marginBottom: '15px', flexWrap: 'wrap' }}>
+                <input type="text" placeholder="Descripción..." value={nuevoGasto.descripcion} onChange={e => setNuevoGasto({...nuevoGasto, descripcion: e.target.value})} style={{ flex: 1, padding: '10px', borderRadius: '5px', border: '1px solid #ccc', minWidth: '150px' }} />
+                <input type="number" placeholder="Bs." value={nuevoGasto.monto} onChange={e => setNuevoGasto({...nuevoGasto, monto: e.target.value})} style={{ width: '100px', padding: '10px', borderRadius: '5px', border: '1px solid #ccc' }} />
+                <button onClick={agregarGasto} style={{ padding: '10px 20px', background: '#e67e22', color: 'white', border: 'none', borderRadius: '5px', fontWeight: 'bold', cursor: 'pointer' }}>Agregar</button>
+              </div>
+
+              {gastosExtra.length > 0 && (
+                <div style={{ background: '#fef3c7', padding: '15px', borderRadius: '5px', marginBottom: '20px' }}>
+                  <strong>Gastos Registrados:</strong>
+                  <ul style={{ paddingLeft: '20px', margin: '10px 0 0 0' }}>
+                    {gastosExtra.map(g => (
+                      <li key={g.id} style={{ marginBottom: '5px' }}>{g.descripcion} - Bs. {g.monto}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}import { useState, useEffect } from 'react';
+import { supabase } from '../supabaseClient';
+import { NumerosALetras } from 'numero-a-letras';
+import ModalCliente from '../components/ModalCliente';
+import ModalVehiculo from '../components/ModalVehiculo';
+
+export default function Proformas() {
+  const [vehiculos, setVehiculos] = useState([]);
+  const [clientes, setClientes] = useState([]);
+  const [proformasGuardadas, setProformasGuardadas] = useState([]);
+  
+  const [busqueda, setBusqueda] = useState('');
+  const [mostrarFormulario, setMostrarFormulario] = useState(false);
+  const [proformaSeleccionada, setProformaSeleccionada] = useState(null);
+  
+  // ESTADOS PARA LOS MODALES
+  const [modalClienteAbierto, setModalClienteAbierto] = useState(false);
+  const [modalVehiculoAbierto, setModalVehiculoAbierto] = useState(false);
+
+  const estadoInicial = {
+    numero_proforma: `${Math.floor(Date.now() / 1000).toString().slice(-5)}`,
+    fecha: new Date().toLocaleDateString('es-BO'),
+    placa_buscada: '', vehiculo_id: '', cliente_nombre: '', telefono_cliente: '', 
+    tiene_seguro: false, seguro: '', es_rc: false, placa_asegurado: '',
+    tiene_terceros: false,
+    marca_modelo: '', color_vehiculo: '', 
+    items: [{ descripcion: '', cantidad: 1, precio_unitario: 0 }],
+    repuestos: [{ descripcion: '', cantidad: 1 }],
+    terceros: [{ descripcion: '', precio_unitario: 0 }]
+  };
+
+  const [proforma, setProforma] = useState(estadoInicial);
+
+  useEffect(() => {
+    cargarDatos();
+  }, []);
+
+  const cargarDatos = async () => {
+    const { data: vehData } = await supabase.from('vehiculos').select('id, placa, marca, modelo, color');
+    if (vehData) setVehiculos(vehData);
+
+    const { data: cliData } = await supabase.from('clientes').select('id, nombre, telefono');
+    if (cliData) setClientes(cliData);
+
+    const { data: profData } = await supabase.from('proformas').select(`
+      *,
+      clientes (nombre, telefono),
+      vehiculos (placa, marca, modelo, color)
+    `).order('fecha', { ascending: false });
+    
+    if (profData) setProformasGuardadas(profData);
+  };
+
+  const proformasFiltradas = proformasGuardadas.filter(p => {
+    const texto = busqueda.toUpperCase();
+    const matchPlaca = p.vehiculos?.placa?.toUpperCase().includes(texto);
+    const matchCliente = p.clientes?.nombre?.toUpperCase().includes(texto);
+    const matchNumero = p.numero_proforma?.toString().toUpperCase().includes(texto);
+    return matchPlaca || matchCliente || matchNumero;
+  });
+
+  const buscarPorPlaca = (texto) => {
+    const textoUpper = texto.toUpperCase();
+    setProforma(prev => ({ ...prev, placa_buscada: textoUpper }));
+    const veh = vehiculos.find(v => v.placa === textoUpper);
+    if (veh) {
+      setProforma(prev => ({ ...prev, vehiculo_id: veh.id, marca_modelo: `${veh.marca} ${veh.modelo}`, color_vehiculo: veh.color || '' }));
+    } else {
+      setProforma(prev => ({ ...prev, vehiculo_id: '', marca_modelo: '', color_vehiculo: '' }));
+    }
+  };
+
+  const buscarCliente = (texto) => {
+    const textoUpper = texto.toUpperCase();
+    const cli = clientes.find(c => c.nombre === textoUpper);
+    setProforma(prev => ({ ...prev, cliente_nombre: textoUpper, telefono_cliente: cli ? cli.telefono : '' }));
+  };
+
+  const agregarItem = () => setProforma({ ...proforma, items: [...proforma.items, { descripcion: '', cantidad: 1, precio_unitario: 0 }] });
+  const actualizarItem = (index, campo, valor) => {
+    const nuevosItems = [...proforma.items];
+    nuevosItems[index][campo] = valor;
+    setProforma({ ...proforma, items: nuevosItems });
+  };
+
+  const agregarRepuesto = () => setProforma({ ...proforma, repuestos: [...proforma.repuestos, { descripcion: '', cantidad: 1 }] });
+  const actualizarRepuesto = (index, campo, valor) => {
+    const nuevosRepuestos = [...proforma.repuestos];
+    nuevosRepuestos[index][campo] = valor;
+    setProforma({ ...proforma, repuestos: nuevosRepuestos });
+  };
+
+  const agregarTercero = () => setProforma({ ...proforma, terceros: [...proforma.terceros, { descripcion: '', precio_unitario: 0 }] });
+  const actualizarTercero = (index, campo, valor) => {
+    const nuevosTerceros = [...proforma.terceros];
+    nuevosTerceros[index][campo] = valor;
+    setProforma({ ...proforma, terceros: nuevosTerceros });
+  };
+
+  const calcularTotal = () => {
+    const totalManoObra = proforma.items.reduce((total, item) => total + item.precio_unitario, 0);
+    const totalTerceros = proforma.tiene_terceros ? proforma.terceros.reduce((total, ter) => total + ter.precio_unitario, 0) : 0;
+    return totalManoObra + totalTerceros;
+  };
+  
+  const totalEnLetras = (monto) => {
+    if (monto === 0) return 'CERO BOLIVIANOS';
+    return `${NumerosALetras(monto).toUpperCase()} BOLIVIANOS`;
+  };
+
+  const cargarDetalleProforma = async (prof) => {
+    setProformaSeleccionada(prof);
+    const { data: itemsData } = await supabase.from('proforma_items').select('*').eq('proforma_id', prof.id).not('descripcion', 'like', '[TERCEROS]%');
+    const { data: repuestosData } = await supabase.from('proforma_repuestos_solicitados').select('*').eq('proforma_id', prof.id);
+    const { data: tercerosData } = await supabase.from('proforma_items').select('*').eq('proforma_id', prof.id).like('descripcion', '[TERCEROS]%');
+
+    setProforma({
+      ...prof,
+      items: itemsData || [], repuestos: repuestosData || [], terceros: tercerosData || [],
+      tiene_terceros: tercerosData && tercerosData.length > 0,
+      cliente_nombre: prof.clientes?.nombre || 'SIN NOMBRE', 
+      placa_buscada: prof.vehiculos?.placa || 'SIN PLACA', 
+      marca_modelo: `${prof.vehiculos?.marca || ''} ${prof.vehiculos?.modelo || ''}`, 
+      color_vehiculo: prof.vehiculos?.color || '',
+      telefono_cliente: prof.clientes?.telefono || ''
+    });
+  };
+
+  const guardarProforma = async (e) => {
+    e.preventDefault();
+    
+    const clienteEncontrado = clientes.find(c => c.nombre.toLowerCase() === proforma.cliente_nombre.toLowerCase());
+    if (!clienteEncontrado) {
+      alert("⛔ CLIENTE NO REGISTRADO. Use el botón '+ NUEVO' para registrarlo.");
+      return; 
+    }
+
+    const vehiculoEncontrado = vehiculos.find(v => v.placa === proforma.placa_buscada);
+    if (!vehiculoEncontrado) {
+      alert("⛔ VEHÍCULO NO REGISTRADO. Use el botón '+ NUEVO' para registrarlo.");
+      return; 
+    }
+
+    const { data: profGuardada, error } = await supabase.from('proformas').insert([{ 
+        vehiculo_id: vehiculoEncontrado.id, 
+        cliente_id: clienteEncontrado.id, 
+        total: calcularTotal(),
+        numero_proforma: proforma.numero_proforma, 
+        seguro: proforma.tiene_seguro ? proforma.seguro : 'SIN SEGURO',
+        es_rc: proforma.es_rc, 
+        placa_asegurado: proforma.placa_asegurado
+      }]).select();
+
+    if (error) return alert("Error: " + error.message);
+
+    const itemsValidos = proforma.items.filter(item => item.descripcion.trim() !== '');
+    if (itemsValidos.length > 0) {
+      await supabase.from('proforma_items').insert(itemsValidos.map(item => ({ proforma_id: profGuardada[0].id, descripcion: item.descripcion, cantidad: 1, precio_unitario: item.precio_unitario })));
+    }
+
+    const repuestosValidos = proforma.repuestos.filter(rep => rep.descripcion.trim() !== '');
+    if (repuestosValidos.length > 0) {
+      await supabase.from('proforma_repuestos_solicitados').insert(repuestosValidos.map(rep => ({ proforma_id: profGuardada[0].id, descripcion: rep.descripcion, cantidad: 1 })));
+    }
+
+    if (proforma.tiene_terceros) {
+      const tercerosValidos = proforma.terceros.filter(ter => ter.descripcion.trim() !== '');
+      if (tercerosValidos.length > 0) {
+        await supabase.from('proforma_items').insert(tercerosValidos.map(ter => ({ proforma_id: profGuardada[0].id, descripcion: `[TERCEROS] ${ter.descripcion}`, cantidad: 1, precio_unitario: ter.precio_unitario })));
+      }
+    }
+
+    alert("¡Proforma guardada exitosamente!");
+    setMostrarFormulario(false);
+    cargarDatos();
+    setProforma(estadoInicial); 
+  };
+
+  return (
+        <div>
+      <div className="print-hide">
+        {/* BARRA DE ACCIONES LIMPIA */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '20px', alignItems: 'center' }}>
+          <button onClick={() => { setProforma(estadoInicial); setMostrarFormulario(true); setProformaSeleccionada(null); }} style={{ padding: '10px 20px', background: '#1e4b8f', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer', fontSize: '16px', fontWeight: 'bold' }}>
+            + Crear Nueva Proforma
+          </button>
+          <input type="text" placeholder="🔍 Buscar por Placa, Cliente o N° Proforma..." value={busqueda} onChange={(e) => setBusqueda(e.target.value)} style={{ padding: '10px', width: '350px', borderRadius: '5px', border: '1px solid #ccc', fontSize: '14px' }} />
+        </div>
+
+        <h3>Historial de Proformas</h3>
+        <table style={{ width: '100%', background: 'white', borderCollapse: 'collapse', textAlign: 'left' }}>
+          <thead>
+            <tr style={{ background: '#eee' }}>
+              <th style={{ padding: '10px' }}>N° Proforma</th>
+              <th style={{ padding: '10px' }}>Cliente</th>
+              <th style={{ padding: '10px' }}>Placa</th>
+              <th style={{ padding: '10px' }}>Total (Bs)</th>
+              <th style={{ padding: '10px' }}>Acciones</th>
+            </tr>
+          </thead>
+          <tbody>
+            {proformasFiltradas.map(p => (
+              <tr key={p.id} style={{ borderBottom: '1px solid #ddd' }}>
+                <td style={{ padding: '10px' }}>{p.numero_proforma}</td>
+                <td style={{ padding: '10px' }}>{p.clientes?.nombre || 'Cliente Ocasional'}</td>
+                <td style={{ padding: '10px' }}>{p.vehiculos?.placa}</td>
+                <td style={{ padding: '10px' }}>{p.total}</td>
+                <td style={{ padding: '10px' }}>
+                  <button onClick={() => cargarDetalleProforma(p)} style={{ padding: '5px 10px', background: '#3498db', color: 'white', border: 'none', borderRadius: '3px', cursor: 'pointer' }}>Ver / Imprimir</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      {(mostrarFormulario || proformaSeleccionada) && (
+        <div className="modal-overlay">
+          <div className="modal-content">
+            <div className="paper-container uppercase-paper" style={{ boxShadow: 'none', margin: 0 }}>
+              
+              <div className="print-hide" style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginBottom: '20px' }}>
+                <button onClick={() => { setMostrarFormulario(false); setProformaSeleccionada(null); setProforma(estadoInicial); }} style={{ padding: '10px 20px', cursor: 'pointer' }}>Cerrar</button>
+                <button onClick={() => window.print()} style={{ padding: '10px 20px', background: '#27ae60', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>🖨️ Imprimir / PDF</button>
+                {mostrarFormulario && <button onClick={guardarProforma} style={{ padding: '10px 20px', background: '#1e4b8f', color: 'white', border: 'none', borderRadius: '5px', cursor: 'pointer' }}>Guardar</button>}
+              </div>
+
+              {/* CABECERA */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', borderBottom: '3px solid #1e4b8f', paddingBottom: '10px', marginBottom: '15px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', width: '40%', alignItems: 'center' }}>
+                  <img src="/logo-mecanicorp.png" alt="Logo" style={{ height: '110px', objectFit: 'contain' }} />
+                  <div style={{ fontSize: '9px', color: '#1e4b8f', textAlign: 'center', marginTop: '5px', lineHeight: '1.3', fontWeight: 'bold' }}>
+                    RADIAL 27 BARRIO ENDE CALLE 3 / PARALELA AV. BANZER Z/NORTE<br/>
+                    TELF. OF.: 77605007 - 77603006<br/>
+                    SANTA CRUZ - BOLIVIA
+                  </div>
+                </div>
+                <div style={{ textAlign: 'right', width: '60%' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 'bold', color: '#1e4b8f', marginBottom: '5px' }}>CHAPERIO - PINTURA - RAMPLA<br/>MECÁNICA - INYECCIÓN ELECTRÓNICA</div>
+                  <div style={{ border: '2px solid #1e4b8f', color: '#1e4b8f', fontSize: '24px', fontWeight: 'bold', padding: '5px 20px', borderRadius: '5px', display: 'inline-block', marginBottom: '5px' }}>PRO-FORMA</div>
+                  <div style={{ fontSize: '11px', fontWeight: 'bold' }}>STEVEN ARAS - 70070044 - 70000570</div>
+                  <div style={{ fontSize: '16px', fontWeight: 'bold', marginTop: '5px' }}>
+                    <strong>Nº </strong> 
+                    {mostrarFormulario ? (
+                     <input type="text" value={proforma.numero_proforma} onChange={e => setProforma({...proforma, numero_proforma: e.target.value})} style={{ width: '150px', fontWeight: 'bold', fontSize: '22px', color: '#e74c3c', textAlign: 'center' }} />
+                    ) : <span style={{ color: '#e74c3c' }}>{proformaSeleccionada?.numero_proforma}</span>}
+                  </div>
+                </div>
+              </div>
+
+              {/* DATOS DEL CLIENTE Y VEHICULO */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '20px', fontSize: '13px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end' }}>
+                  <div style={{ width: '65%', display: 'flex', alignItems: 'flex-end', gap: '10px' }}>
+                    <strong style={{ marginRight: '5px', whiteSpace: 'nowrap' }}>CLIENTE: </strong>
+                    {mostrarFormulario ? (
+                      <>
+                        <input type="text" list="lista-clientes" value={proforma.cliente_nombre} onChange={e => buscarCliente(e.target.value)} style={{ width: '100%', borderBottom: '1px solid #000' }} />
+                        <datalist id="lista-clientes">{clientes.map(c => <option key={c.id} value={c.nombre} />)}</datalist>
+                        <button type="button" onClick={() => setModalClienteAbierto(true)} style={{ fontSize: '11px', background: '#e74c3c', color: 'white', padding: '3px 8px', border: 'none', borderRadius: '3px', cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: 'bold' }}>+ NUEVO</button>
+                      </>
+                    ) : proformaSeleccionada?.clientes?.nombre}
+                  </div>
+                  <div style={{ width: '30%' }}>
+                    <strong>TELÉFONO: </strong> {mostrarFormulario ? proforma.telefono_cliente : proformaSeleccionada?.clientes?.telefono}
+                  </div>
+                </div>

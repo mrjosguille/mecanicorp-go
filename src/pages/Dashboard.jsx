@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabaseClient';
-
+import { useAuth } from '../context/AuthContext';
 export default function Dashboard() {
+  const { perfil } = useAuth();
   const [stats, setStats] = useState({ vehiculos: 0, ordenes: 0, proformas: 0, entregasHoy: 0 });
 
   useEffect(() => {
@@ -29,6 +30,16 @@ export default function Dashboard() {
       entregasHoy: entregasCount || 0
     });
   };
+
+    // Si es un trabajador de taller, le mostramos un mensaje simple
+  if (['chapista', 'mecanico', 'ramplero'].includes(perfil?.rol)) {
+    return (
+      <div style={{ padding: '40px', textAlign: 'center' }}>
+        <h2 style={{ color: 'var(--mecanicorp-blue)' }}>Bienvenido a tu Taller</h2>
+        <p style={{ color: 'var(--text-muted)' }}>Usa el menú de la izquierda para ir a "Mi Taller" o "Kardex".</p>
+      </div>
+    );
+  }
 
   return (
     <div>
